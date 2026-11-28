@@ -119,6 +119,10 @@ Application state held in backend RAM lasts for that process's lifetime. For an 
 
 For process-bound identifiers inside a handshake or tool catalog, use `--cache-ttl-ms 0` to retrieve fresh metadata. Bridges to a separate desktop application should be checked for successful reconnection to that application's existing state.
 
+Maintainers of servers already behind the proxy can follow the
+[MCP wrapper migration guide](docs/mcp-wrapper-migration.md) to remove duplicate
+idle and discovery logic.
+
 ## Build and test
 
 The tested setup is Windows x64, a stable Rust toolchain with its native linker, rustfmt, Clippy, and Node.js 24 for the integration suite. The transport uses JSON-RPC 2.0 over JSON Lines. The Unix process-group implementation is experimental.
