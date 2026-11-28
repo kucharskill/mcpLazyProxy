@@ -116,6 +116,3 @@ For process-bound identifiers inside a handshake or tool catalog, use `--cache-t
 
 Use `mcp_process_status` to find the log for the current proxy. The log can
 contain environment values and MCP messages, so review it before sharing.
-
-See the [technical notes](docs/technical-notes.md) for build instructions,
-update behavior, and the optional diagnostics controls.
