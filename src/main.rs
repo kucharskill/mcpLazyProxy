@@ -6,6 +6,7 @@ mod config;
 mod diagnostics;
 mod install_cleanup;
 mod logging;
+mod process_status;
 #[cfg(windows)]
 mod update;
 
@@ -27,6 +28,7 @@ struct Pending {
     method: String,
     cache_key: String,
     started: Instant,
+    first_tools_page: bool,
 }
 struct Proxy {
     config: Config,
@@ -43,6 +45,8 @@ struct Proxy {
     pending: HashMap<String, Pending>,
     server_pending: HashMap<String, Instant>,
     expires: Instant,
+    sleep_requested: bool,
+    backend_has_tools: Option<bool>,
     output: tokio::io::Stdout,
     diagnostics: Option<diagnostics::Control>,
     log: Option<logging::Log>,
@@ -112,6 +116,8 @@ impl Proxy {
                     method: method.clone(),
                     cache_key,
                     started: Instant::now(),
+                    first_tools_page: method == "tools/list"
+                        && message["params"]["cursor"].is_null(),
                 },
             );
             message["id"] = json!(wire);
@@ -174,11 +180,18 @@ impl Proxy {
         if method == "initialize" {
             self.initialize = message["params"].clone();
         }
+        if method == "tools/call" && message["params"]["name"] == process_status::NAME {
+            return self.process_status(id, &message["params"]).await;
+        }
+        if method == "tools/list" && self.backend_has_tools == Some(false) {
+            return self.local_tools(id, &message["params"]).await;
+        }
         let key = Cache::key(&method, &message["params"], &self.initialize);
         if self.backend.is_none() && cacheable(&method) {
-            if let Some(result) = self.cache.get(&key) {
+            if let Some(mut result) = self.cache.get(&key) {
                 eprintln!("mcp-lazy: cache hit {method}");
                 self.log_event("cache_hit", json!({"method":method,"key":key}));
+                self.with_process_tool(&method, message["params"]["cursor"].is_null(), &mut result);
                 return self
                     .out(&json!({"jsonrpc":"2.0","id":id,"result":result}))
                     .await;
@@ -231,6 +244,8 @@ impl Proxy {
                     }
                     let key = Cache::key("initialize", &self.initialize, &self.initialize);
                     self.cache.put(&key, &message["result"]);
+                    self.backend_has_tools =
+                        Some(message["result"]["capabilities"]["tools"].is_object());
                     self.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
                         .await?;
                     for queued in std::mem::take(&mut self.queue) {
@@ -244,6 +259,9 @@ impl Proxy {
                         && let Some(result) = message.get("result")
                     {
                         self.cache.put(&pending.cache_key, result);
+                    }
+                    if let Some(result) = message.get_mut("result") {
+                        self.with_process_tool(&pending.method, pending.first_tools_page, result);
                     }
                     message["id"] = pending.id;
                     return self.out(&message).await;
@@ -260,6 +278,7 @@ impl Proxy {
         self.out(&message).await
     }
     async fn stop(&mut self, reason: &str) {
+        self.sleep_requested = false;
         self.handshake = None;
         self.server_pending.clear();
         if let Some(mut backend) = self.backend.take() {
@@ -271,15 +290,22 @@ impl Proxy {
             );
         }
     }
-    async fn stop_discovery(&mut self) {
-        if !self.operational
-            && self.backend.is_some()
-            && self.pending.is_empty()
+    fn has_work(&self) -> bool {
+        !(self.pending.is_empty()
             && self.queue.is_empty()
             && self.server_pending.is_empty()
-            && self.handshake.is_none()
-        {
+            && self.handshake.is_none())
+    }
+    async fn stop_if_idle(&mut self) {
+        if self.backend.is_none() || self.has_work() {
+            return;
+        }
+        if self.sleep_requested {
+            self.stop("sleep_requested").await;
+        } else if !self.operational {
             self.stop("discovery_complete").await;
+        } else if !self.config.idle.is_zero() && Instant::now() >= self.expires {
+            self.stop("idle_timeout").await;
         }
     }
     async fn fail(&mut self, reason: &str) -> io::Result<()> {
@@ -329,6 +355,8 @@ async fn run(config: Config) -> io::Result<()> {
         pending: HashMap::new(),
         server_pending: HashMap::new(),
         expires: Instant::now(),
+        sleep_requested: false,
+        backend_has_tools: None,
         output: tokio::io::stdout(),
         diagnostics,
         log,
@@ -379,10 +407,6 @@ async fn run(config: Config) -> io::Result<()> {
                     || proxy.server_pending.values().any(|started| started.elapsed() >= proxy.config.response_timeout) {
                     proxy.fail("MCP response timeout; backend stopped; operation outcome may be unknown; no automatic retry").await.map(|_| true)
                 } else {
-                    if !proxy.config.idle.is_zero() && proxy.backend.is_some() && proxy.pending.is_empty() && proxy.queue.is_empty()
-                        && proxy.server_pending.is_empty() && proxy.handshake.is_none() && Instant::now() >= proxy.expires {
-                        proxy.stop("idle_timeout").await;
-                    }
                     Ok(true)
                 }
             },
@@ -394,7 +418,7 @@ async fn run(config: Config) -> io::Result<()> {
             _ => (),
         }
         match action {
-            Ok(true) => proxy.stop_discovery().await,
+            Ok(true) => proxy.stop_if_idle().await,
             Ok(false) => break Ok(()),
             Err(e) => break Err(e),
         }

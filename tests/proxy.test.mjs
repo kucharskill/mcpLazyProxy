@@ -37,6 +37,89 @@ function connect(dir,{env={},extra=[],mode='server',executable=binary}={}){
   };
 }
 const call=(p,name,args={})=>p.request('tools/call',{name,arguments:args});
+async function processStatus(p, args = {}) {
+  const response = await call(p, 'mcp_process_status', args);
+  assert.ok(response.result, JSON.stringify(response));
+  const status = response.result.structuredContent;
+  assert.deepEqual(JSON.parse(response.result.content[0].text), status);
+  return status;
+}
+
+test('process status is advertised on the first catalog page and local when asleep', async () => {
+  const dir = await workspace();
+  for (const warm of [false, true]) {
+    const p = connect(dir);
+    try {
+      await p.init();
+      const first = (await p.request('tools/list')).result;
+      assert.deepEqual(first.tools.map(t => t.name), ['echo', 'mcp_process_status']);
+      assert.equal(first.extra, 'original');
+      assert.equal(first.nextCursor, 'next');
+      assert.equal(first.tools[1].inputSchema.properties.keep_alive_sec.minimum, 0);
+      const next = (await p.request('tools/list', {cursor: first.nextCursor})).result;
+      assert.deepEqual(next.tools.map(t => t.name), ['echo']);
+      const before = await records(dir);
+      const status = await processStatus(p);
+      assert.equal(status.state, 'sleeping');
+      assert.equal(status.sleep_in_sec, null);
+      assert.equal(status.idle_timeout_sec, 0.5);
+      assert.match(basename(status.logFilePath), new RegExp('^' + p.child.pid + '_'));
+      await access(status.logFilePath);
+      const extension = await processStatus(p, {keep_alive_sec: 10});
+      assert.equal(extension.state, 'sleeping');
+      assert.equal(extension.logFilePath, undefined);
+      assert.equal((await call(p, 'mcp_process_status', {keep_alive_sec: -1})).error.code, -32602);
+      assert.deepEqual(await records(dir), before);
+      if (warm) assert.match(p.stderr, /cache hit tools\/list/);
+    } finally { await p.close(); }
+  }
+});
+
+test('process status supplies a catalog for a server without the tools capability', async () => {
+  const dir = await workspace();
+  const p = connect(dir, {mode: 'no-tools'});
+  try {
+    assert.deepEqual((await p.init()).capabilities.tools, {});
+    assert.deepEqual((await p.request('tools/list')).result.tools.map(t => t.name), ['mcp_process_status']);
+    assert.ok(!(await records(dir)).some(r => r.event === 'tools/list'));
+  } finally { await p.close(); }
+});
+
+test('process status extends an idle deadline and reads it without renewing it', async () => {
+  const dir = await workspace();
+  const p = connect(dir);
+  try {
+    await p.init();
+    const backendPid = text(await call(p, 'echo')).pid;
+    const extended = await processStatus(p, {keep_alive_sec: 2});
+    assert.equal(extended.state, 'running');
+    assert.equal(extended.sleep_in_sec, 2);
+    await delay(750);
+    assert.ok(alive(backendPid), 'past the configured 500 ms idle timeout');
+    assert.equal((await processStatus(p, {keep_alive_sec: 1})).sleep_in_sec, 2);
+    await until(async () => (await processStatus(p)).state === 'sleeping', 'extended deadline expires', 2300);
+    assert.ok(!alive(backendPid));
+  } finally { await p.close(); }
+});
+
+test('explicit sleep preserves outstanding requests and allows the next tool call to restart', async () => {
+  const dir = await workspace();
+  const p = connect(dir, {extra: ['--idle-ms', '0']});
+  try {
+    await p.init();
+    const slow = call(p, 'echo', {delay: 550});
+    const pending = await processStatus(p, {keep_alive_sec: 0});
+    assert.equal(pending.state, 'sleep_pending');
+    assert.equal(pending.busy, true);
+    const backendPid = text(await slow).pid;
+    await until(() => !alive(backendPid), 'backend stops after the pending response');
+    const next = text(await call(p, 'echo'));
+    assert.notEqual(next.pid, backendPid);
+    assert.equal((await processStatus(p, {keep_alive_sec: 0})).state, 'sleeping');
+    assert.ok(!alive(next.pid));
+  } finally { await p.close(); }
+});
+
 test('version is readable through a captured native process',()=>{
   const result=spawnSync(binary,['--version'],{encoding:'utf8',windowsHide:true});
   assert.equal(result.status,0,result.stderr);assert.equal(result.stderr,'');

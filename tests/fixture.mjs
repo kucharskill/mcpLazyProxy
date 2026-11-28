@@ -17,7 +17,7 @@ else if(mode==='child') {
     if(mode==='logging'&&m.method==='initialize')process.stderr.write(Buffer.from([255,10]));
     if(mode==='logging')process.stderr.write('fixture diagnostic '+(m.method||'response')+'\n');
     if(m.method==='initialize') {
-      out({id:m.id,result:{protocolVersion:m.params.protocolVersion, capabilities:{tools:{listChanged:true}},serverInfo:{name:'fixture',version:'1'},_meta:{ttlMs:0,opaque:[1,2]}}});
+      out({id:m.id,result:{protocolVersion:m.params.protocolVersion, capabilities:mode==='no-tools'?{}:{tools:{listChanged:true}},serverInfo:{name:'fixture',version:'1'},_meta:{ttlMs:0,opaque:[1,2]}}});
     } else if(m.method==='server/discover') {
       out({id:m.id,result:{supportedVersions:['2026-07-28'],capabilities:{tools:{listChanged:true}},extra:{preserve:true}}});
     } else if(m.method==='notifications/initialized') {

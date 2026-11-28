@@ -75,7 +75,21 @@ The installer, startup cleanup, and updater share an exclusive file lock. A proc
 
 ## Cache and lifetime
 
-Successful `initialize`, `server/discover`, and `tools/list` results are cached for **10 minutes**. The cache preserves their full results, including schemas, extension fields, numeric precision, and server metadata such as `ttlMs`. The local cache TTL is configured independently. Tool execution requests go to the live backend.
+Successful `initialize`, `server/discover`, and `tools/list` results are cached for **10 minutes**. The cache preserves their full results, including schemas, extension fields, numeric precision, and server metadata such as `ttlMs`. The local cache TTL is configured independently. The proxy adds its process control tool when serving the catalog, including from cache.
+
+`mcp_process_status` reports the local backend state, its configured idle limit,
+and the seconds before it is eligible to stop. Outstanding requests can delay
+shutdown. A status-only call also returns `logFilePath` when the instance has a
+log. The path points to the local file and the response contains no log entries.
+
+- Omit `keep_alive_sec` to check status without changing the deadline.
+- Set it to a positive integer up to 86400 to keep a running backend alive at
+  least that long from now. A later existing deadline stays in effect.
+- Set it to `0` to stop the backend once current requests finish, even when
+  automatic idle shutdown is disabled. Save work kept in process memory first.
+
+This tool leaves stopped backends asleep. The next regular tool call starts the
+backend again. `mcp_process_status` is reserved for the proxy.
 
 Cache identity includes the backend command, arguments, working directory, sorted environment, request parameters, and initialization parameters. Session noise is filtered case-insensitively: `PATH`, `CODEX_TOOL_CALL_ID`, `INIT_*`, and `NPM_*`. Cache filenames use hashes of the launch context; files contain the metadata responses. Clear the cache when a PATH change resolves the same command to a different executable. A server's `notifications/tools/list_changed` invalidates cached catalog pages.
 

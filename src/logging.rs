@@ -3,10 +3,12 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
+    path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub struct Log {
+    pub path: PathBuf,
     writer: BufWriter<File>,
     deferred: bool,
 }
@@ -18,11 +20,10 @@ impl Log {
             .ok_or_else(|| io::Error::other("missing executable name"))?;
         let directory = std::env::temp_dir().join(stem);
         fs::create_dir_all(&directory)?;
-        let file = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(directory.join(format!("{}_{}.jsonl", std::process::id(), stamp())))?;
+        let path = directory.join(format!("{}_{}.jsonl", std::process::id(), stamp()));
+        let file = OpenOptions::new().append(true).create(true).open(&path)?;
         Ok(Self {
+            path,
             writer: BufWriter::with_capacity(8192, file),
             deferred: false,
         })
