@@ -46,8 +46,9 @@ async function processStatus(p, args = {}) {
 }
 
 test('process status is advertised on the first catalog page and local when asleep', async () => {
-  const dir = await workspace();
-  for (const warm of [false, true]) {
+  const dir = await workspace(), keeper = connect(dir);
+  await keeper.request('ping');
+  try { for (const warm of [false, true]) {
     const p = connect(dir);
     try {
       await p.init();
@@ -72,7 +73,7 @@ test('process status is advertised on the first catalog page and local when asle
       assert.deepEqual(await records(dir), before);
       if (warm) assert.match(p.stderr, /cache hit tools\/list/);
     } finally { await p.close(); }
-  }
+  } } finally { await keeper.close(); }
 });
 
 test('process status supplies a catalog for a server without the tools capability', async () => {
@@ -230,10 +231,11 @@ test('response timeout still works when automatic idle shutdown is disabled',asy
 });
 test('warm cache across replicas preserves all result fields and ignores agreed env noise',async()=>{
   const dir=await workspace();let p=connect(dir),init,list;
-  try{init=await p.init();list=(await p.request('tools/list')).result;}finally{await p.close();}
+  const keeper=p;
+  init=await p.init();list=(await p.request('tools/list')).result;
   p=connect(dir,{env:{PATH:process.env.PATH+';unused',INIT_CWD:'different',npm_config_test:'different',CODEX_TOOL_CALL_ID:'different'}});
   try{assert.deepEqual(await p.init(),init);assert.deepEqual((await p.request('tools/list',{},'new-id')).result,list);assert.equal((await records(dir)).filter(x=>x.event==='start').length,2);assert.match(p.stderr,/cache hit/);}
-  finally{await p.close();}
+  finally{await p.close();await keeper.close();}
 });
 test('idle tree cleanup, handshake replay, concurrent replies, ping and discovery cannot shorten tool grace',async()=>{
   const dir=await workspace(),p=connect(dir);
@@ -290,8 +292,9 @@ test('hard killing proxy leaves no descendant processes on Windows',{skip:proces
 test('modern discovery and tools cache preserve original discovery',{timeout:10000},async()=>{
   const dir=await workspace();let p=connect(dir,{mode:'modern'}),discovery;
   const params={_meta:{'io.modelcontextprotocol/protocolVersion':'2026-07-28'}};
-  try{discovery=(await p.request('server/discover',params)).result;await p.request('tools/list',params);}finally{await p.close();}
-  p=connect(dir,{mode:'modern'});try{assert.deepEqual((await p.request('server/discover',params)).result,discovery);await p.request('tools/list',params);assert.equal((await records(dir)).filter(x=>x.event==='start').length,2);text(await call(p,'echo'));}finally{await p.close();}
+  const keeper=p;
+  discovery=(await p.request('server/discover',params)).result;await p.request('tools/list',params);
+  p=connect(dir,{mode:'modern'});try{assert.deepEqual((await p.request('server/discover',params)).result,discovery);await p.request('tools/list',params);assert.equal((await records(dir)).filter(x=>x.event==='start').length,2);text(await call(p,'echo'));}finally{await p.close();await keeper.close();}
 });
 test('parent death shuts down proxy even when another process keeps stdin open',{skip:process.platform!=='win32'},async()=>{
   const dir=await workspace();let info,pids=[];
@@ -412,4 +415,29 @@ test('unwritable log directory leaves MCP available',async()=>{
   const dir=await workspace();await writeFile(join(dir,basename(binary,extname(binary))),'blocked');
   const p=connect(dir,{env:{TEMP:dir,TMP:dir}});
   try{assert.deepEqual((await p.request('ping')).result,{});}finally{await p.close();}
+});
+
+test('first instance refreshes metadata after the final owner exits or crashes', async () => {
+  const dir=await workspace();
+  for (const crash of [false,true]) {
+    const first=connect(dir);
+    await first.init();
+    await first.request('tools/list');
+    assert.match(first.stderr,/cache miss initialize/);
+    assert.match(first.stderr,/cache miss tools\/list/);
+    const second=connect(dir);
+    try {
+      await second.init();await second.request('tools/list');
+      assert.match(second.stderr,/cache hit initialize/);
+      assert.match(second.stderr,/cache hit tools\/list/);
+      await first.close();
+      const third=connect(dir);
+      try {await third.init();assert.match(third.stderr,/cache hit initialize/);}finally{await third.close();}
+    } finally {
+      if(crash){second.child.kill('SIGKILL');await until(()=>second.child.exitCode!==null||second.child.signalCode!==null);}
+      else await second.close();
+    }
+  }
+  const fresh=connect(dir);
+  try {await fresh.init();assert.match(fresh.stderr,/cache miss initialize/);}finally{await fresh.close();}
 });

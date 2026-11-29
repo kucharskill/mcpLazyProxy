@@ -2,7 +2,7 @@ use crate::config::{Config, environment};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
+    fs::{self, File, OpenOptions, TryLockError},
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -26,16 +26,61 @@ pub fn discovery(method: &str) -> bool {
 pub struct Cache {
     root: PathBuf,
     ttl: Duration,
+    alive: Option<File>,
 }
 impl Cache {
     pub fn new(config: &Config) -> Self {
         let command: Vec<_> = config.command.iter().map(|s| s.to_string_lossy()).collect();
         // Never persist raw environment variables or command arguments.
         let identity = json!({"format":1,"command":command,"env":environment(),"cwd":std::env::current_dir().ok()});
-        Self {
-            root: config.cache_dir.join(hash(&identity)),
-            ttl: config.ttl,
+        Self::open(config.cache_dir.join(hash(&identity)), config.ttl)
+    }
+    fn open(root: PathBuf, ttl: Duration) -> Self {
+        let alive = if ttl.is_zero() {
+            None
+        } else {
+            match Self::join(&root) {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    eprintln!("mcp-lazy: cache coordination failed; bypassing cache: {error}");
+                    None
+                }
+            }
+        };
+        Self { root, ttl, alive }
+    }
+    fn join(root: &std::path::Path) -> std::io::Result<File> {
+        fs::create_dir_all(root)?;
+        let open = |name| {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(root.join(name))
+        };
+        let startup = open("startup.lock")?;
+        startup.lock()?;
+        let alive = open("alive.lock")?;
+        match alive.try_lock() {
+            Ok(()) => {
+                for entry in fs::read_dir(root)? {
+                    let path = entry?.path();
+                    if path
+                        .extension()
+                        .is_some_and(|extension| extension == "json")
+                    {
+                        fs::remove_file(path)?;
+                    }
+                }
+                alive.unlock()?;
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Err(error),
         }
+        // Startup serialization closes the gap between exclusive and shared ownership.
+        alive.lock_shared()?;
+        Ok(alive)
     }
     pub fn key(method: &str, params: &Value, initialize: &Value) -> String {
         format!(
@@ -45,9 +90,7 @@ impl Cache {
         )
     }
     pub fn get(&self, key: &str) -> Option<Value> {
-        if self.ttl.is_zero() {
-            return None;
-        }
+        self.alive.as_ref()?;
         let data = fs::read(self.root.join(format!("{key}.json"))).ok()?;
         let entry: Value = serde_json::from_slice(&data).ok()?;
         let age = now().checked_sub(entry["writtenMs"].as_u64()?)?;
@@ -57,7 +100,7 @@ impl Cache {
         entry.get("result").cloned()
     }
     pub fn put(&self, key: &str, result: &Value) {
-        if self.ttl.is_zero() {
+        if self.alive.is_none() {
             return;
         }
         let save = || -> std::io::Result<()> {
