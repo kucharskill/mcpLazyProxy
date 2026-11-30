@@ -23,6 +23,10 @@ use tokio::{
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(120);
 
+struct CacheWait {
+    message: Value,
+    started: Instant,
+}
 struct Pending {
     id: Value,
     method: String,
@@ -33,6 +37,8 @@ struct Pending {
 struct Proxy {
     config: Config,
     cache: Cache,
+    cache_fills: HashMap<String, std::fs::File>,
+    cache_waiters: Vec<CacheWait>,
     backend: Option<Backend>,
     operational: bool,
     events: mpsc::Sender<Event>,
@@ -125,8 +131,15 @@ impl Proxy {
         }
         self.send(&message).await
     }
-    async fn client(&mut self, mut message: Value) -> io::Result<()> {
-        if self.diagnostic_input("client-in", &message)? {
+    async fn client(&mut self, message: Value) -> io::Result<()> {
+        self.client_request(message, None).await
+    }
+    async fn client_request(
+        &mut self,
+        mut message: Value,
+        waiting_since: Option<Instant>,
+    ) -> io::Result<()> {
+        if waiting_since.is_none() && self.diagnostic_input("client-in", &message)? {
             return Ok(());
         }
         let Some(method) = message["method"].as_str().map(str::to_owned) else {
@@ -139,6 +152,21 @@ impl Proxy {
             return Ok(());
         };
         let Some(id) = message.get("id").cloned() else {
+            if method == "notifications/cancelled"
+                && let Some(index) = self
+                    .cache_waiters
+                    .iter()
+                    .position(|w| w.message["id"] == message["params"]["requestId"])
+            {
+                let waiting = self.cache_waiters.remove(index);
+                return self
+                    .error(
+                        waiting.message["id"].clone(),
+                        -32800,
+                        "Cancelled while waiting for metadata cache",
+                    )
+                    .await;
+            }
             if method == "notifications/initialized" {
                 self.initialized = true;
                 if self.backend.is_some() && self.handshake.is_none() {
@@ -178,6 +206,19 @@ impl Proxy {
                 .await;
         }
         if method == "initialize" {
+            let waiters = std::mem::take(&mut self.cache_waiters);
+            for waiting in waiters {
+                if waiting.message["method"] == "server/discover" {
+                    self.error(
+                        waiting.message["id"].clone(),
+                        -32000,
+                        "MCP discovery superseded by legacy initialization",
+                    )
+                    .await?;
+                } else {
+                    self.cache_waiters.push(waiting);
+                }
+            }
             // A client may abandon slow modern discovery and fall back to legacy.
             // Negotiate legacy on a fresh process, not one already serving modern MCP.
             if !self.operational
@@ -205,8 +246,48 @@ impl Proxy {
                     .out(&json!({"jsonrpc":"2.0","id":id,"result":result}))
                     .await;
             }
-            eprintln!("mcp-lazy: cache miss {method}");
-            self.log_event("cache_miss", json!({"method":method,"key":key}));
+            if waiting_since.is_none() {
+                eprintln!("mcp-lazy: cache miss {method}");
+                self.log_event("cache_miss", json!({"method":method,"key":key}));
+            }
+            let started = waiting_since.unwrap_or_else(Instant::now);
+            if started.elapsed() < Duration::from_secs(30) {
+                match self.cache.try_fill(&key) {
+                    Ok(Some(guard)) => {
+                        // The previous owner may have written between our read and lock attempt.
+                        if let Some(mut result) = self.cache.get(&key) {
+                            self.log_event("cache_hit", json!({"method":method,"key":key}));
+                            self.with_process_tool(
+                                &method,
+                                message["params"]["cursor"].is_null(),
+                                &mut result,
+                            );
+                            return self
+                                .out(&json!({"jsonrpc":"2.0","id":id,"result":result}))
+                                .await;
+                        }
+                        self.cache_fills.insert(key.clone(), guard);
+                    }
+                    Ok(None) => {
+                        if self.cache_waiters.len() + self.pending.len() + self.queue.len() >= 256 {
+                            return self
+                                .error(id, -32000, "Too many outstanding MCP requests")
+                                .await;
+                        }
+                        if waiting_since.is_none() {
+                            self.log_event(
+                                "cache_wait",
+                                json!({"method":method,"key":key,"limitMs":30000}),
+                            );
+                        }
+                        self.cache_waiters.push(CacheWait { message, started });
+                        return Ok(());
+                    }
+                    Err(_) => (), // Cache coordination errors must not break MCP.
+                }
+            } else {
+                self.log_event("cache_wait_timeout", json!({"method":method,"key":key}));
+            }
         }
         if self.pending.len() + self.queue.len() >= 256 {
             return self
@@ -269,6 +350,7 @@ impl Proxy {
                     {
                         self.cache.put(&pending.cache_key, result);
                     }
+                    self.cache_fills.remove(&pending.cache_key);
                     if let Some(result) = message.get_mut("result") {
                         self.with_process_tool(&pending.method, pending.first_tools_page, result);
                     }
@@ -287,6 +369,7 @@ impl Proxy {
         self.out(&message).await
     }
     async fn stop(&mut self, reason: &str) {
+        self.cache_fills.clear();
         self.sleep_requested = false;
         self.handshake = None;
         self.server_pending.clear();
@@ -351,6 +434,8 @@ async fn run(config: Config) -> io::Result<()> {
     let diagnostics = diagnostics::Control::open(&config.cache_dir.join("diagnostics")).ok();
     let mut proxy = Proxy {
         cache: Cache::new(&config),
+        cache_fills: HashMap::new(),
+        cache_waiters: Vec::new(),
         config,
         backend: None,
         operational: false,
@@ -408,8 +493,15 @@ async fn run(config: Config) -> io::Result<()> {
                 Event::ParentGone => Ok(false), _ => Ok(true),
             },
             _ = tick.tick() => {
+                let mut wait_result = Ok(());
+                for waiting in std::mem::take(&mut proxy.cache_waiters) {
+                    if let Err(error) = proxy.client_request(waiting.message, Some(waiting.started)).await {
+                        wait_result = Err(error);
+                        break;
+                    }
+                }
                 proxy.log_idle_deferred();
-                if proxy.handshake.as_ref().is_some_and(|(_, deadline)| Instant::now() >= *deadline)
+                if let Err(error) = wait_result { Err(error) } else if proxy.handshake.as_ref().is_some_and(|(_, deadline)| Instant::now() >= *deadline)
                     || proxy.pending.values().any(|p| matches!(p.method.as_str(), "initialize" | "server/discover") && p.started.elapsed() >= INITIALIZE_TIMEOUT) {
                     proxy.fail("MCP backend initialization timed out").await.map(|_| true)
                 } else if proxy.pending.values().any(|p| p.started.elapsed() >= proxy.config.response_timeout)

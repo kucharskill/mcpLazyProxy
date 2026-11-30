@@ -21,6 +21,7 @@ else if(mode==='child') {
       out({id:m.id,result:{protocolVersion:m.params.protocolVersion, capabilities:mode==='no-tools'?{}:{tools:{listChanged:true}},serverInfo:{name:'fixture',version:'1'},_meta:{ttlMs:0,opaque:[1,2]}}});
     } else if(m.method==='server/discover') {
       if(mode==='stuck-discovery')return;
+      if(mode==='delayed-discovery'){setTimeout(()=>out({id:m.id,result:{supportedVersions:['2026-07-28'],capabilities:{tools:{}}}}),Number(process.env.FIXTURE_DISCOVERY_DELAY||1000));return;}
       if(mode==='slow-discovery'){modernSelected=true;setTimeout(()=>out({id:m.id,result:{supportedVersions:['2026-07-28'],capabilities:{tools:{}}}}),400);return;}
       out({id:m.id,result:{supportedVersions:['2026-07-28'],capabilities:{tools:{listChanged:true}},extra:{preserve:true}}});
     } else if(m.method==='notifications/initialized') {

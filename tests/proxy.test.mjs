@@ -468,3 +468,94 @@ test('stuck discovery stops after the startup timeout instead of the one-hour re
     await until(async()=> (await records(dir)).every(e=>e.event!=='start'||!alive(e.pid)),'discovery backend exits');
   } finally {await p.close();}
 });
+
+
+test('cold replicas share discovery while ping stays responsive',async()=>{
+  const dir=await workspace(),a=connect(dir,{mode:'delayed-discovery'});let b;
+  try {
+    const first=a.request('server/discover');
+    await until(async()=> (await records(dir)).some(e=>e.event==='server/discover'));
+    b=connect(dir,{mode:'delayed-discovery'});
+    const second=b.request('server/discover');
+    await delay(150);
+    assert.deepEqual((await b.request('ping')).result,{});
+    assert.deepEqual((await second).result,(await first).result);
+    assert.equal((await records(dir)).filter(e=>e.event==='start').length,1);
+  }finally{await a.close();if(b)await b.close();}
+});
+
+test('a crashed cache owner releases discovery to a waiting replica',async()=>{
+  const dir=await workspace(),a=connect(dir,{mode:'delayed-discovery'});let b;
+  try {
+    a.send({id:'owner',method:'server/discover',params:{}});
+    await until(async()=> (await records(dir)).some(e=>e.event==='server/discover'));
+    b=connect(dir,{mode:'delayed-discovery'});
+    const reply=b.request('server/discover');await delay(150);
+    a.child.kill('SIGKILL');
+    assert.ok((await reply).result);
+    assert.equal((await records(dir)).filter(e=>e.event==='start').length,2);
+  }finally{if(a.child.signalCode===null)await a.close();if(b)await b.close();}
+});
+
+test('cache wait can be cancelled without starting another backend',async()=>{
+  const dir=await workspace(),a=connect(dir,{mode:'delayed-discovery'});let b;
+  try {
+    const first=a.request('server/discover');
+    await until(async()=> (await records(dir)).some(e=>e.event==='server/discover'));
+    b=connect(dir,{mode:'delayed-discovery'});
+    const second=b.request('server/discover',{},'cancel-wait');await delay(150);
+    b.send({method:'notifications/cancelled',params:{requestId:'cancel-wait'}});
+    assert.equal((await second).error.code,-32800);await first;
+    assert.equal((await records(dir)).filter(e=>e.event==='start').length,1);
+  }finally{await a.close();if(b)await b.close();}
+});
+
+test('different metadata keys do not wait for each other',async()=>{
+  const dir=await workspace(),a=connect(dir,{mode:'delayed-discovery'}),b=connect(dir,{mode:'delayed-discovery'});
+  try {
+    await Promise.all([a.request('server/discover',{variant:1}),b.request('server/discover',{variant:2})]);
+    assert.equal((await records(dir)).filter(e=>e.event==='start').length,2);
+  }finally{await a.close();await b.close();}
+});
+
+test('cache waiting falls back after thirty seconds without stealing the owner lock',{timeout:65000},async()=>{
+  const dir=await workspace(),options={mode:'delayed-discovery',env:{FIXTURE_DISCOVERY_DELAY:'31000'}},a=connect(dir,options);let b;
+  try {
+    const first=a.request('server/discover',{},'owner',40000);
+    await until(async()=> (await records(dir)).some(e=>e.event==='server/discover'));
+    b=connect(dir,options);const started=Date.now();
+    const second=b.request('server/discover',{},'waiter',63000);
+    await until(async()=> (await records(dir)).filter(e=>e.event==='start').length===2,'bounded cache wait',32000);
+    assert.ok(Date.now()-started>=29500);
+    assert.deepEqual((await b.request('ping')).result,{});
+    assert.ok((await first).result);assert.ok((await second).result);
+  }finally{await a.close();if(b)await b.close();}
+});
+
+
+test('legacy fallback cancels queued discovery without replaying it later',async()=>{
+  const dir=await workspace(),a=connect(dir,{mode:'delayed-discovery'});let b;
+  try {
+    const first=a.request('server/discover');
+    await until(async()=> (await records(dir)).some(e=>e.event==='server/discover'));
+    b=connect(dir,{mode:'delayed-discovery'});
+    const discovery=b.request('server/discover');await delay(150);
+    assert.ok((await b.init()).capabilities);
+    assert.match((await discovery).error.message,/superseded/);
+    await first;await delay(150);
+    assert.equal((await records(dir)).filter(e=>e.event==='server/discover').length,1);
+  }finally{await a.close();if(b)await b.close();}
+});
+
+test('stdin EOF stops a cache waiter promptly without spawning its backend',async()=>{
+  const dir=await workspace(),a=connect(dir,{mode:'delayed-discovery'});let b;
+  try {
+    const first=a.request('server/discover');
+    await until(async()=> (await records(dir)).some(e=>e.event==='server/discover'));
+    b=connect(dir,{mode:'delayed-discovery'});
+    b.send({id:'waiting',method:'server/discover',params:{}});await delay(150);
+    await b.close();b=null;
+    await first;
+    assert.equal((await records(dir)).filter(e=>e.event==='start').length,1);
+  }finally{await a.close();if(b)await b.close();}
+});

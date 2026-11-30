@@ -99,6 +99,23 @@ impl Cache {
         }
         entry.get("result").cloned()
     }
+    // A nonblocking per-response lock; dropping the file also handles process crashes.
+    pub fn try_fill(&self, key: &str) -> std::io::Result<Option<File>> {
+        if self.alive.is_none() {
+            return Err(std::io::Error::other("cache unavailable"));
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join(format!("{key}.fill.lock")))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
     pub fn put(&self, key: &str, result: &Value) {
         if self.alive.is_none() {
             return;
@@ -124,10 +141,11 @@ impl Cache {
     pub fn invalidate_tools(&self) {
         if let Ok(files) = fs::read_dir(&self.root) {
             for file in files.flatten() {
-                if file
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("tools_list-")
+                if file.path().extension().is_some_and(|ext| ext == "json")
+                    && file
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("tools_list-")
                 {
                     let _ = fs::remove_file(file.path());
                 }

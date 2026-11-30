@@ -92,6 +92,8 @@ backend again. `mcp_process_status` is reserved for the proxy.
 
 After a real client operation, the default idle allowance is **30 minutes**, renewed when the request is sent and when its response arrives. Discovery, pings, and background server callbacks leave that deadline unchanged. Pending requests in either direction protect the process until their responses or deadlines arrive.
 
+When replicas request the same uncached metadata, one fetches it while the others wait up to **30 seconds** for the shared result. Waiting leaves pings responsive. If the owner exits, another replica can take over; after 30 seconds a waiting replica can start its own backend. Separate commands, environments, working directories, and metadata requests have separate locks.
+
 Discovery and initialization (`server/discover`, `initialize`, and replayed handshakes) have a **120-second startup timeout**. If the client abandons pending discovery and falls back to legacy initialization, the proxy starts a fresh backend for that handshake.
 
 Other requests have a separate **1-hour response timeout**. A timeout ends the backend and returns error `-32000` to outstanding client requests, including concurrent operations. Their effects may already have happened, so the client receives the error and decides how to proceed. A later request can start a fresh backend.
