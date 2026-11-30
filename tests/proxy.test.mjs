@@ -25,9 +25,9 @@ function connect(dir,{env={},extra=[],mode='server',executable=binary}={}){
     if(m.method==='roots/list')send({id:m.id,result:{roots:[{uri:'file:///test'}]}});
     else if(pending.has(m.id)){pending.get(m.id)(m);pending.delete(m.id);}
   });
-  function request(method,params={},id=++sequence){
+  function request(method,params={},id=++sequence,timeoutMs=5000){
     return new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>{pending.delete(id);reject(Error(`timeout ${method}: ${stderr}`));},5000);
+      const timer=setTimeout(()=>{pending.delete(id);reject(Error(`timeout ${method}: ${stderr}`));},timeoutMs);
       pending.set(id,m=>{clearTimeout(timer);resolve(m);}); send({id,method,params});
     });
   }
@@ -440,4 +440,31 @@ test('first instance refreshes metadata after the final owner exits or crashes',
   }
   const fresh=connect(dir);
   try {await fresh.init();assert.match(fresh.stderr,/cache miss initialize/);}finally{await fresh.close();}
+});
+
+test('legacy fallback after slow discovery uses a fresh backend',async()=>{
+  const dir=await workspace(),p=connect(dir,{mode:'slow-discovery'});
+  try {
+    const discovery=p.request('server/discover',{});
+    await until(async()=> (await records(dir)).some(e=>e.event==='server/discover'));
+    await p.init();
+    assert.match((await discovery).error.message,/superseded/);
+    assert.ok((await p.request('tools/list')).result.tools.length);
+    const events=await records(dir);
+    const discoveryPid=events.find(e=>e.event==='server/discover').pid;
+    const initPid=events.find(e=>e.event==='initialize').pid;
+    assert.notEqual(discoveryPid,initPid);
+    assert.ok(!events.some(e=>e.event==='initialize' && e.pid===discoveryPid));
+  } finally {await p.close();}
+});
+
+test('stuck discovery stops after the startup timeout instead of the one-hour response timeout',{timeout:75000},async()=>{
+  const dir=await workspace(),p=connect(dir,{mode:'stuck-discovery'});
+  try {
+    const started=Date.now();
+    const reply=await p.request('server/discover',{},'stuck',70000);
+    assert.match(reply.error.message,/initialization timed out/);
+    assert.ok(Date.now()-started>=59000);
+    await until(async()=> (await records(dir)).every(e=>e.event!=='start'||!alive(e.pid)),'discovery backend exits');
+  } finally {await p.close();}
 });

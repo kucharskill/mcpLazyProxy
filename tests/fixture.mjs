@@ -10,15 +10,18 @@ else if(mode==='child') {
   setInterval(()=>{},1000);
 } else {
   const out = m => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...m})+'\n');
-  let initialized=false, calls=new Map(), rootsCall;
+  let initialized=false, modernSelected=false, calls=new Map(), rootsCall;
   const rl=createInterface({input:process.stdin});
   rl.on('line',line=>{
     const m=JSON.parse(line); record(m.method||'response', {id:m.id});
     if(mode==='logging'&&m.method==='initialize')process.stderr.write(Buffer.from([255,10]));
     if(mode==='logging')process.stderr.write('fixture diagnostic '+(m.method||'response')+'\n');
     if(m.method==='initialize') {
+      if(mode==='slow-discovery' && modernSelected) {out({id:m.id,error:{code:-32600,message:'connection is serving modern protocol; initialize not accepted'}});return;}
       out({id:m.id,result:{protocolVersion:m.params.protocolVersion, capabilities:mode==='no-tools'?{}:{tools:{listChanged:true}},serverInfo:{name:'fixture',version:'1'},_meta:{ttlMs:0,opaque:[1,2]}}});
     } else if(m.method==='server/discover') {
+      if(mode==='stuck-discovery')return;
+      if(mode==='slow-discovery'){modernSelected=true;setTimeout(()=>out({id:m.id,result:{supportedVersions:['2026-07-28'],capabilities:{tools:{}}}}),400);return;}
       out({id:m.id,result:{supportedVersions:['2026-07-28'],capabilities:{tools:{listChanged:true}},extra:{preserve:true}}});
     } else if(m.method==='notifications/initialized') {
       initialized=true;

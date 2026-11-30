@@ -178,6 +178,15 @@ impl Proxy {
                 .await;
         }
         if method == "initialize" {
+            // A client may abandon slow modern discovery and fall back to legacy.
+            // Negotiate legacy on a fresh process, not one already serving modern MCP.
+            if !self.operational
+                && self.pending.values().any(|p| p.method == "server/discover")
+                && self.pending.values().all(|p| p.method == "server/discover")
+            {
+                self.fail("MCP discovery superseded by legacy initialization")
+                    .await?;
+            }
             self.initialize = message["params"].clone();
         }
         if method == "tools/call" && message["params"]["name"] == process_status::NAME {
@@ -401,7 +410,7 @@ async fn run(config: Config) -> io::Result<()> {
             _ = tick.tick() => {
                 proxy.log_idle_deferred();
                 if proxy.handshake.as_ref().is_some_and(|(_, deadline)| Instant::now() >= *deadline)
-                    || proxy.pending.values().any(|p| p.method == "initialize" && p.started.elapsed() >= INITIALIZE_TIMEOUT) {
+                    || proxy.pending.values().any(|p| matches!(p.method.as_str(), "initialize" | "server/discover") && p.started.elapsed() >= INITIALIZE_TIMEOUT) {
                     proxy.fail("MCP backend initialization timed out").await.map(|_| true)
                 } else if proxy.pending.values().any(|p| p.started.elapsed() >= proxy.config.response_timeout)
                     || proxy.server_pending.values().any(|started| started.elapsed() >= proxy.config.response_timeout) {
