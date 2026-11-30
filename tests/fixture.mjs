@@ -30,6 +30,14 @@ else if(mode==='child') {
     }
     else if(m.method==='tools/list') {
       out({id:m.id,result:{tools:[{name:'echo',inputSchema:{type:'object',properties:{session_id:{type:'string'}}}}],_meta:{ttlMs:0},extra:'original',...(m.params?.cursor?{page:m.params.cursor}:{nextCursor:'next'})}});
+    } else if(m.method==='resources/list'||m.method==='resources/templates/list') {
+      if(mode==='no-resources'){out({id:m.id,error:{code:-32601,message:'unknown resources method'}});return;}
+      const field=m.method==='resources/list'?'resources':'resourceTemplates';
+      const item=field==='resources'?{uri:'file:///fixture',name:mode==='cwd-resources'?process.cwd():'resource'}:{uriTemplate:'file:///fixture/{name}',name:'template'};
+      const result={[field]:[item],_meta:{ttlMs:0,opaque:['original']},extra:{preserve:true},...(m.params?.cursor?{page:m.params.cursor}:{nextCursor:'next'})};
+      if(mode==='delayed-resources')setTimeout(()=>out({id:m.id,result}),400);else out({id:m.id,result});
+    } else if(m.method==='resources/read') {
+      out({id:m.id,result:{contents:[{uri:m.params.uri,text:String(process.pid)}]}});
     } else if(m.method==='notifications/cancelled') {
       const timer=calls.get(m.params.requestId); clearTimeout(timer); calls.delete(m.params.requestId);
       out({id:m.params.requestId,error:{code:-32800,message:'cancelled'}});
@@ -41,6 +49,7 @@ else if(mode==='child') {
       if(name==='roots') { rootsCall=m.id; out({id:7,method:'roots/list',params:{}}); return; }
       if(name==='background_roots')setTimeout(()=>out({id:'background-roots',method:'roots/list',params:{}}),400);
       if(name==='changed') out({method:'notifications/tools/list_changed'});
+      if(name==='resources_changed') out({method:'notifications/resources/list_changed'});
       const timer=setTimeout(()=>{ calls.delete(m.id); out({id:m.id,result:{content:[{type:'text',text:JSON.stringify({name,pid:process.pid,args:a})}],_meta:{opaque:'keep'}}}); }, a.delay||0);
       calls.set(m.id,timer);
     } else if(m.id==='background-roots' && !m.method) {

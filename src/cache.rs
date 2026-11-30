@@ -14,14 +14,17 @@ pub fn hash(value: &Value) -> String {
     )
 }
 pub fn cacheable(method: &str) -> bool {
-    matches!(method, "initialize" | "server/discover" | "tools/list")
+    matches!(
+        method,
+        "initialize"
+            | "server/discover"
+            | "tools/list"
+            | "resources/list"
+            | "resources/templates/list"
+    )
 }
 pub fn discovery(method: &str) -> bool {
-    cacheable(method)
-        || matches!(
-            method,
-            "prompts/list" | "resources/list" | "resources/templates/list"
-        )
+    cacheable(method) || method == "prompts/list"
 }
 pub struct Cache {
     root: PathBuf,
@@ -138,14 +141,13 @@ impl Cache {
             eprintln!("mcp-lazy: cache write failed (continuing without cache)");
         }
     }
-    pub fn invalidate_tools(&self) {
+    pub fn invalidate(&self, prefixes: &[&str]) {
         if let Ok(files) = fs::read_dir(&self.root) {
             for file in files.flatten() {
                 if file.path().extension().is_some_and(|ext| ext == "json")
-                    && file
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("tools_list-")
+                    && prefixes
+                        .iter()
+                        .any(|prefix| file.file_name().to_string_lossy().starts_with(prefix))
                 {
                     let _ = fs::remove_file(file.path());
                 }

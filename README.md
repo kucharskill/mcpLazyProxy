@@ -72,7 +72,7 @@ once every ten minutes and skip freshly installed copies during that interval.
 
 ## Cache and lifetime
 
-Successful `initialize`, `server/discover`, and `tools/list` results are cached for **10 minutes**. The first proxy instance for a cache identity discards metadata left by previous runs. Concurrent instances share fresh responses until the last instance exits; the next start refreshes metadata even within the TTL. The cache preserves their full results, including schemas, extension fields, numeric precision, and server metadata such as `ttlMs`. The local cache TTL is configured independently. The proxy adds its process control tool when serving the catalog, including from cache.
+Successful `initialize`, `server/discover`, `tools/list`, `resources/list`, and `resources/templates/list` results are cached for **10 minutes**. The first proxy instance for a cache identity discards metadata left by previous runs. Concurrent instances share fresh responses until the last instance exits; the next start refreshes metadata even within the TTL. The cache preserves their full results, including schemas, extension fields, numeric precision, and server metadata such as `ttlMs`. The local cache TTL is configured independently. Resource list-change and client root-change notifications invalidate both resource catalogs. The proxy adds its process control tool when serving the catalog, including from cache.
 
 `mcp_process_status` reports the local backend state, its configured idle limit,
 and the seconds before it is eligible to stop. Outstanding requests can delay

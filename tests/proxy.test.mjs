@@ -15,8 +15,8 @@ async function workspace(){return mkdtemp(resolve('.tmp/tests/run-'));}
 async function records(dir){try{return (await readFile(join(dir,'events.jsonl'),'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);}catch{return [];}}
 async function until(fn,message='condition',ms=5000){const end=Date.now()+ms;while(Date.now()<end){if(await fn())return;await delay(25);}throw Error('timeout: '+message);}
 function alive(pid){try{process.kill(pid,0);return true;}catch{return false;}}
-function connect(dir,{env={},extra=[],mode='server',executable=binary}={}){
-  const child=spawn(executable,['--cache-dir',join(dir,'cache'),'--idle-ms','500','--discovery-idle-ms','120','--shutdown-ms','100',...extra,'--',process.execPath,fixture,join(dir,'events.jsonl'),mode],{env:{...process.env,MCP_LAZY_DIAGNOSTICS:'1',...env},windowsHide:true});
+function connect(dir,{env={},extra=[],mode='server',executable=binary,cwd}={}){
+  const child=spawn(executable,['--cache-dir',join(dir,'cache'),'--idle-ms','500','--discovery-idle-ms','120','--shutdown-ms','100',...extra,'--',process.execPath,fixture,join(dir,'events.jsonl'),mode],{env:{...process.env,MCP_LAZY_DIAGNOSTICS:'1',...env},windowsHide:true,cwd});
   let sequence=0,stderr='',messages=[],pending=new Map();
   child.stderr.on('data',data=>stderr+=data); child.on('error',()=>{});
   const send=m=>child.stdin.write(JSON.stringify({jsonrpc:'2.0',...m})+'\n');
@@ -557,5 +557,101 @@ test('stdin EOF stops a cache waiter promptly without spawning its backend',asyn
     await b.close();b=null;
     await first;
     assert.equal((await records(dir)).filter(e=>e.event==='start').length,1);
+  }finally{await a.close();if(b)await b.close();}
+});
+
+
+test('resource catalogs preserve full results and pages in shared cache',async()=>{
+  const dir=await workspace(),a=connect(dir,{mode:'modern'});let b;
+  try {
+    await a.request('server/discover');
+    const expected=[];
+    for(const method of ['resources/list','resources/templates/list'])for(const params of [{},{cursor:'page-2'}]){
+      const response=await a.request(method,params);assert.ok(response.result);
+      assert.deepEqual(response.result._meta,{ttlMs:0,opaque:['original']});
+      expected.push({method,params,result:response.result});
+    }
+    await until(async()=> (await records(dir)).every(e=>e.event!=='start'||!alive(e.pid)));
+    const starts=(await records(dir)).filter(e=>e.event==='start').length;
+    b=connect(dir,{mode:'modern'});await b.request('server/discover');
+    for(const x of expected)assert.deepEqual((await b.request(x.method,x.params)).result,x.result);
+    assert.equal((await records(dir)).filter(e=>e.event==='start').length,starts);
+  }finally{await a.close();if(b)await b.close();}
+});
+
+test('resource list changes invalidate both catalogs across replicas',async()=>{
+  const dir=await workspace(),a=connect(dir,{mode:'modern'});let b;
+  try {
+    await a.request('server/discover');
+    for(const method of ['resources/list','resources/templates/list'])assert.ok((await a.request(method)).result);
+    b=connect(dir,{mode:'modern'});await b.request('server/discover');
+    await call(a,'resources_changed');
+    const starts=(await records(dir)).filter(e=>e.event==='start').length;
+    for(const method of ['resources/list','resources/templates/list'])assert.ok((await b.request(method)).result);
+    assert.equal((await records(dir)).filter(e=>e.event==='start').length,starts+2);
+    assert.ok(b.messages.every(m=>!m.result?.tools),'resource catalogs do not gain proxy tools');
+  }finally{await a.close();if(b)await b.close();}
+});
+
+test('cold replicas coalesce each resource catalog request',async()=>{
+  for(const method of ['resources/list','resources/templates/list']){
+    const dir=await workspace(),a=connect(dir,{mode:'delayed-resources'});let b;
+    try {
+      const first=a.request(method);
+      await until(async()=> (await records(dir)).some(e=>e.event===method));
+      b=connect(dir,{mode:'delayed-resources'});
+      assert.deepEqual((await b.request(method)).result,(await first).result);
+      assert.equal((await records(dir)).filter(e=>e.event==='start').length,1);
+    }finally{await a.close();if(b)await b.close();}
+  }
+});
+
+test('resource reads stay live and resource errors are not cached',async()=>{
+  const dir=await workspace(),a=connect(dir,{mode:'modern'});let b;
+  try {
+    await a.request('server/discover');await a.request('resources/list');
+    b=connect(dir,{mode:'modern'});await b.request('server/discover');
+    const first=await a.request('resources/read',{uri:'file:///fixture'});
+    const second=await b.request('resources/read',{uri:'file:///fixture'});
+    assert.notEqual(first.result.contents[0].text,second.result.contents[0].text);
+  }finally{await a.close();if(b)await b.close();}
+  const errors=await workspace(),p=connect(errors,{mode:'no-resources'});
+  try {
+    for(let i=0;i<2;i++){
+      assert.equal((await p.request('resources/list')).error.code,-32601);
+      await until(async()=> (await records(errors)).every(e=>e.event!=='start'||!alive(e.pid)));
+    }
+    assert.equal((await records(errors)).filter(e=>e.event==='start').length,2);
+  }finally{await p.close();}
+});
+
+
+test('project-dependent resource catalogs stay partitioned by working directory',async()=>{
+  const dir=await workspace(),left=join(dir,'left'),right=join(dir,'right');
+  await mkdir(left);await mkdir(right);
+  const a=connect(dir,{mode:'cwd-resources',cwd:left}),b=connect(dir,{mode:'cwd-resources',cwd:right});let same;
+  try {
+    const first=(await a.request('resources/list')).result;
+    same=connect(dir,{mode:'cwd-resources',cwd:left});
+    assert.deepEqual((await same.request('resources/list')).result,first);
+    const other=(await b.request('resources/list')).result;
+    assert.notEqual(first.resources[0].name,other.resources[0].name);
+    assert.equal(first.resources[0].name,left);assert.equal(other.resources[0].name,right);
+    assert.equal((await records(dir)).filter(e=>e.event==='start').length,2);
+  }finally{await a.close();await b.close();if(same)await same.close();}
+});
+
+
+test('client root changes invalidate cached resource catalogs without waking a backend',async()=>{
+  const dir=await workspace(),a=connect(dir,{mode:'modern'});let b;
+  try {
+    await a.request('server/discover');
+    for(const method of ['resources/list','resources/templates/list'])assert.ok((await a.request(method)).result);
+    b=connect(dir,{mode:'modern'});await b.request('server/discover');
+    const starts=(await records(dir)).filter(e=>e.event==='start').length;
+    b.send({method:'notifications/roots/list_changed'});await b.request('ping');
+    assert.equal((await records(dir)).filter(e=>e.event==='start').length,starts);
+    for(const method of ['resources/list','resources/templates/list'])assert.ok((await b.request(method)).result);
+    assert.equal((await records(dir)).filter(e=>e.event==='start').length,starts+2);
   }finally{await a.close();if(b)await b.close();}
 });

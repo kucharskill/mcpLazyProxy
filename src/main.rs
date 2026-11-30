@@ -152,6 +152,10 @@ impl Proxy {
             return Ok(());
         };
         let Some(id) = message.get("id").cloned() else {
+            if method == "notifications/roots/list_changed" {
+                self.cache
+                    .invalidate(&["resources_list-", "resources_templates_list-"]);
+            }
             if method == "notifications/cancelled"
                 && let Some(index) = self
                     .cache_waiters
@@ -360,8 +364,12 @@ impl Proxy {
             }
             return Ok(());
         }
+        if message["method"] == "notifications/resources/list_changed" {
+            self.cache
+                .invalidate(&["resources_list-", "resources_templates_list-"]);
+        }
         if message["method"] == "notifications/tools/list_changed" {
-            self.cache.invalidate_tools();
+            self.cache.invalidate(&["tools_list-"]);
         }
         if let Some(id) = message.get("id") {
             self.server_pending.insert(id.to_string(), Instant::now());
