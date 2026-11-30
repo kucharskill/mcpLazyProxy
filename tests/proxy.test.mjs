@@ -458,13 +458,13 @@ test('legacy fallback after slow discovery uses a fresh backend',async()=>{
   } finally {await p.close();}
 });
 
-test('stuck discovery stops after the startup timeout instead of the one-hour response timeout',{timeout:75000},async()=>{
+test('stuck discovery stops after the startup timeout instead of the one-hour response timeout',{timeout:135000},async()=>{
   const dir=await workspace(),p=connect(dir,{mode:'stuck-discovery'});
   try {
     const started=Date.now();
-    const reply=await p.request('server/discover',{},'stuck',70000);
+    const reply=await p.request('server/discover',{},'stuck',130000);
     assert.match(reply.error.message,/initialization timed out/);
-    assert.ok(Date.now()-started>=59000);
+    assert.ok(Date.now()-started>=119000);
     await until(async()=> (await records(dir)).every(e=>e.event!=='start'||!alive(e.pid)),'discovery backend exits');
   } finally {await p.close();}
 });

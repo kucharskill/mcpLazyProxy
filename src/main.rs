@@ -21,7 +21,7 @@ use tokio::{
     time::{Instant, interval},
 };
 
-const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct Pending {
     id: Value,
