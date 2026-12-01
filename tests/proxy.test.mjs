@@ -258,9 +258,11 @@ test('server requests and cancellation IDs survive proxy routing',async()=>{
   const dir=await workspace(),p=connect(dir);
   try{
     await p.init();assert.deepEqual(text(await call(p,'roots')).roots,[{uri:'file:///test'}]);
-    const cancelled=p.request('tools/call',{name:'echo',arguments:{delay:2000}},'cancel-me');
+    p.send({id:'cancel-me',method:'tools/call',params:{name:'echo',arguments:{delay:2000}}});
     await delay(80);p.send({method:'notifications/cancelled',params:{requestId:'cancel-me',reason:'test'}});
-    assert.equal((await cancelled).error.code,-32800);
+    await until(async()=> (await records(dir)).some(e=>e.event==='notifications/cancelled'));
+    await delay(100);assert.ok(!p.messages.some(m=>m.id==='cancel-me'));
+    assert.ok((await call(p,'echo')).result);
   }finally{await p.close();}
 });
 test('cache partitions pages and invalidates dynamic tools list',async()=>{
@@ -503,9 +505,9 @@ test('cache wait can be cancelled without starting another backend',async()=>{
     const first=a.request('server/discover');
     await until(async()=> (await records(dir)).some(e=>e.event==='server/discover'));
     b=connect(dir,{mode:'delayed-discovery'});
-    const second=b.request('server/discover',{},'cancel-wait');await delay(150);
+    b.send({id:'cancel-wait',method:'server/discover',params:{}});await delay(150);
     b.send({method:'notifications/cancelled',params:{requestId:'cancel-wait'}});
-    assert.equal((await second).error.code,-32800);await first;
+    await first;await delay(100);assert.ok(!b.messages.some(m=>m.id==='cancel-wait'));
     assert.equal((await records(dir)).filter(e=>e.event==='start').length,1);
   }finally{await a.close();if(b)await b.close();}
 });
@@ -654,4 +656,62 @@ test('client root changes invalidate cached resource catalogs without waking a b
     for(const method of ['resources/list','resources/templates/list'])assert.ok((await b.request(method)).result);
     assert.equal((await records(dir)).filter(e=>e.event==='start').length,starts+2);
   }finally{await a.close();if(b)await b.close();}
+});
+
+
+test('silent cancellation cannot timeout and kill a different active operation',async()=>{
+  const dir=await workspace(),p=connect(dir,{mode:'silent-cancel',extra:['--response-timeout-ms','700','--idle-ms','0']});
+  try {
+    await p.init();
+    const before=text(await call(p,'echo')).pid;
+    p.send({id:'abandoned',method:'tools/call',params:{name:'echo',arguments:{delay:2000}}});
+    await until(async()=> (await records(dir)).filter(e=>e.event==='tools/call').length>=2);
+    p.send({method:'notifications/cancelled',params:{requestId:'abandoned'}});
+    await delay(350);
+    const active=call(p,'echo',{delay:500});
+    const response=await active;
+    assert.ok(response.result,JSON.stringify(response));assert.equal(text(response).pid,before);
+    assert.ok(!p.messages.some(m=>m.id==='abandoned'));
+    assert.equal(text(await call(p,'echo')).pid,before);
+  }finally{await p.close();}
+});
+
+test('cancelled cold metadata releases the shared fill lock for another replica',async()=>{
+  const dir=await workspace(),a=connect(dir,{mode:'delayed-discovery'});let b;
+  try {
+    a.send({id:'abandoned',method:'server/discover',params:{}});
+    await until(async()=> (await records(dir)).some(e=>e.event==='server/discover'));
+    b=connect(dir,{mode:'delayed-discovery'});const reply=b.request('server/discover');await delay(100);
+    a.send({method:'notifications/cancelled',params:{requestId:'abandoned'}});
+    assert.ok((await reply).result);
+    assert.ok(!a.messages.some(m=>m.id==='abandoned'));
+    assert.equal((await records(dir)).filter(e=>e.event==='start').length,2);
+  }finally{await a.close();if(b)await b.close();}
+});
+
+test('late replies and repeated cancellation cannot affect a reused client request ID',async()=>{
+  const dir=await workspace(),p=connect(dir,{mode:'late-cancel',extra:['--idle-ms','0']});
+  try {
+    await p.init();p.send({id:'reuse',method:'tools/call',params:{name:'echo',arguments:{delay:250}}});
+    await until(async()=> (await records(dir)).some(e=>e.event==='tools/call'));
+    p.send({method:'notifications/cancelled',params:{requestId:'reuse'}});
+    p.send({method:'notifications/cancelled',params:{requestId:'reuse'}});
+    const fresh=await p.request('tools/call',{name:'echo',arguments:{delay:450}},'reuse');
+    assert.ok(fresh.result);assert.equal(text(fresh).args.delay,450);
+    assert.equal(p.messages.filter(m=>m.id==='reuse').length,1);
+  }finally{await p.close();}
+});
+
+
+test('cancelling a request queued behind replay leaves the handshake and other requests intact',async()=>{
+  const dir=await workspace(),p=connect(dir,{mode:'slow-initialize'});
+  try {
+    await p.init();await until(async()=> (await records(dir)).every(e=>e.event!=='start'||!alive(e.pid)));
+    p.send({id:'queued-cancel',method:'tools/call',params:{name:'echo'}});
+    await until(async()=> (await records(dir)).filter(e=>e.event==='initialize').length===2);
+    p.send({method:'notifications/cancelled',params:{requestId:'queued-cancel'}});
+    assert.ok((await call(p,'echo')).result);
+    assert.ok(!p.messages.some(m=>m.id==='queued-cancel'));
+    assert.equal((await records(dir)).filter(e=>e.event==='tools/call').length,1);
+  }finally{await p.close();}
 });

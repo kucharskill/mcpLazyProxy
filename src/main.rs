@@ -156,20 +156,35 @@ impl Proxy {
                 self.cache
                     .invalidate(&["resources_list-", "resources_templates_list-"]);
             }
-            if method == "notifications/cancelled"
-                && let Some(index) = self
+            if method == "notifications/cancelled" {
+                let request_id = &message["params"]["requestId"];
+                if let Some(index) = self
                     .cache_waiters
                     .iter()
-                    .position(|w| w.message["id"] == message["params"]["requestId"])
-            {
-                let waiting = self.cache_waiters.remove(index);
-                return self
-                    .error(
-                        waiting.message["id"].clone(),
-                        -32800,
-                        "Cancelled while waiting for metadata cache",
-                    )
-                    .await;
+                    .position(|w| w.message["id"] == *request_id)
+                {
+                    self.cache_waiters.remove(index);
+                } else if let Some(index) = self.queue.iter().position(|m| m["id"] == *request_id) {
+                    self.queue.remove(index);
+                } else if let Some(wire) = self
+                    .pending
+                    .iter()
+                    .find(|(_, p)| p.id == *request_id)
+                    .map(|(wire, _)| wire.clone())
+                {
+                    message["params"]["requestId"] = json!(wire);
+                    if self.backend.is_some() {
+                        self.send(&message).await?;
+                    }
+                    if let Some(pending) = self.pending.remove(&wire) {
+                        self.cache_fills.remove(&pending.cache_key);
+                        self.log_event(
+                            "request_cancelled",
+                            json!({"method":pending.method,"id":pending.id}),
+                        );
+                    }
+                }
+                return Ok(());
             }
             if method == "notifications/initialized" {
                 self.initialized = true;
@@ -177,29 +192,6 @@ impl Proxy {
                     self.send(&message).await?;
                 }
             } else if self.backend.is_some() {
-                if method == "notifications/cancelled" {
-                    if let Some(index) = self
-                        .queue
-                        .iter()
-                        .position(|m| m["id"] == message["params"]["requestId"])
-                    {
-                        let queued = self.queue.remove(index);
-                        return self
-                            .error(
-                                queued["id"].clone(),
-                                -32800,
-                                "Cancelled before backend was ready",
-                            )
-                            .await;
-                    }
-                    if let Some((wire, _)) = self
-                        .pending
-                        .iter()
-                        .find(|(_, p)| p.id == message["params"]["requestId"])
-                    {
-                        message["params"]["requestId"] = json!(wire);
-                    }
-                }
                 self.send(&message).await?;
             }
             return Ok(());

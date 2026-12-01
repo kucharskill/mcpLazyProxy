@@ -18,7 +18,8 @@ else if(mode==='child') {
     if(mode==='logging')process.stderr.write('fixture diagnostic '+(m.method||'response')+'\n');
     if(m.method==='initialize') {
       if(mode==='slow-discovery' && modernSelected) {out({id:m.id,error:{code:-32600,message:'connection is serving modern protocol; initialize not accepted'}});return;}
-      out({id:m.id,result:{protocolVersion:m.params.protocolVersion, capabilities:mode==='no-tools'?{}:{tools:{listChanged:true}},serverInfo:{name:'fixture',version:'1'},_meta:{ttlMs:0,opaque:[1,2]}}});
+      const reply={id:m.id,result:{protocolVersion:m.params.protocolVersion, capabilities:mode==='no-tools'?{}:{tools:{listChanged:true}},serverInfo:{name:'fixture',version:'1'},_meta:{ttlMs:0,opaque:[1,2]}}};
+      if(mode==='slow-initialize')setTimeout(()=>out(reply),300);else out(reply);
     } else if(m.method==='server/discover') {
       if(mode==='stuck-discovery')return;
       if(mode==='delayed-discovery'){setTimeout(()=>out({id:m.id,result:{supportedVersions:['2026-07-28'],capabilities:{tools:{}}}}),Number(process.env.FIXTURE_DISCOVERY_DELAY||1000));return;}
@@ -39,8 +40,9 @@ else if(mode==='child') {
     } else if(m.method==='resources/read') {
       out({id:m.id,result:{contents:[{uri:m.params.uri,text:String(process.pid)}]}});
     } else if(m.method==='notifications/cancelled') {
+      if(mode==='late-cancel')return;
       const timer=calls.get(m.params.requestId); clearTimeout(timer); calls.delete(m.params.requestId);
-      out({id:m.params.requestId,error:{code:-32800,message:'cancelled'}});
+      if(mode!=='silent-cancel')out({id:m.params.requestId,error:{code:-32800,message:'cancelled'}});
     } else if(m.method==='tools/call') {
       const {name,arguments:a={}}=m.params;
       if(mode!=='modern' && !initialized) { out({id:m.id,error:{code:-32000,message:'missing initialized'}}); return; }
