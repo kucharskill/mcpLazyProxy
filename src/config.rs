@@ -6,6 +6,7 @@ pub const VERSION: &str = match option_env!("MCP_LAZY_RELEASE_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
+#[derive(Clone)]
 pub struct Config {
     pub command: Vec<OsString>,
     pub cache_dir: PathBuf,
@@ -13,6 +14,7 @@ pub struct Config {
     pub idle: Duration,
     pub shutdown: Duration,
     pub response_timeout: Duration,
+    pub group: Option<String>,
 }
 
 impl Config {
@@ -26,7 +28,7 @@ impl Config {
             let _ = writeln!(
                 io::stdout(),
                 "mcp-lazy-proxy [--cache-dir DIR] [--cache-ttl-ms N] [--idle-ms N]\n\
-                [--shutdown-ms N] [--response-timeout-ms N] -- COMMAND [ARGS...]\n\
+                [--shutdown-ms N] [--response-timeout-ms N] [--group NAME] -- COMMAND [ARGS...]\n\
                 Defaults: cache OS_TEMP/mcp-lazy-proxy, TTL 600000, idle 1800000, shutdown 2000, response timeout 3600000.\n\
                 Zero cache TTL disables caching; zero idle disables automatic idle shutdown. Logs use stderr."
             );
@@ -39,6 +41,7 @@ impl Config {
             idle: Duration::from_secs(1800),
             shutdown: Duration::from_secs(2),
             response_timeout: Duration::from_secs(3600),
+            group: None,
         };
         let mut i = 0;
         while i < args.len() {
@@ -52,6 +55,23 @@ impl Config {
                 .ok_or_else(|| invalid("missing option value"))?;
             if option == "--cache-dir" {
                 config.cache_dir = value.into();
+            } else if option == "--group" {
+                config.group = Some(
+                    value
+                        .to_str()
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 64
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                        })
+                        .ok_or_else(|| {
+                            invalid(
+                                "group must be 1..64 ASCII letters, digits, hyphens or underscores",
+                            )
+                        })?
+                        .to_owned(),
+                );
             } else {
                 let ms = value
                     .to_str()
@@ -103,6 +123,44 @@ pub fn environment() -> BTreeMap<String, String> {
             #[cfg(windows)]
             let key = key.to_ascii_uppercase();
             Some((key, value.to_string_lossy().into_owned()))
+        })
+        .collect()
+}
+
+pub fn group_environment() -> BTreeMap<OsString, OsString> {
+    env::vars_os()
+        .filter_map(|(name, value)| {
+            if name
+                .to_string_lossy()
+                .eq_ignore_ascii_case("CODEX_TOOL_CALL_ID")
+            {
+                return None;
+            }
+            #[cfg(windows)]
+            {
+                let name = OsString::from(name.to_string_lossy().to_ascii_uppercase());
+                if name == "PATH" {
+                    let codex = env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| {
+                        env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".codex"))
+                    });
+                    if let Some(codex) = codex {
+                        let shims = codex.join("tmp").join("arg0-windows");
+                        let paths = env::split_paths(&value);
+                        let normalized = env::join_paths(paths.filter(|entry| {
+                            !entry.parent().is_some_and(|parent| {
+                                parent
+                                    .as_os_str()
+                                    .to_string_lossy()
+                                    .eq_ignore_ascii_case(&shims.as_os_str().to_string_lossy())
+                            })
+                        }));
+                        return Some((name, normalized.unwrap_or(value)));
+                    }
+                }
+                Some((name, value))
+            }
+            #[cfg(not(windows))]
+            Some((name, value))
         })
         .collect()
 }

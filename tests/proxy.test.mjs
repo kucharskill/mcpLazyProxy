@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn,spawnSync} from 'node:child_process';
 import {createInterface} from 'node:readline';
+import {createConnection} from 'node:net';
 import {mkdir,readFile,mkdtemp,copyFile,rename,writeFile,access,readdir} from 'node:fs/promises';
 import {resolve,join,basename,extname} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -37,6 +38,7 @@ function connect(dir,{env={},extra=[],mode='server',executable=binary,cwd}={}){
   };
 }
 const call=(p,name,args={})=>p.request('tools/call',{name,arguments:args});
+const grouped = ['--group', 'shared-fixture', '--idle-ms', '0'];
 async function processStatus(p, args = {}) {
   const response = await call(p, 'mcp_process_status', args);
   assert.ok(response.result, JSON.stringify(response));
@@ -44,6 +46,179 @@ async function processStatus(p, args = {}) {
   assert.deepEqual(JSON.parse(response.result.content[0].text), status);
   return status;
 }
+
+test('named group shares one backend and isolates IDs, progress and cancellation', async () => {
+  const dir = await workspace();
+  const members = Array.from({length: 3}, () => connect(dir, {extra: grouped}));
+  try {
+    await Promise.all(members.map(p => p.init()));
+    const catalogs = await Promise.all(members.map(p => p.request('tools/list')));
+    assert.ok(catalogs.every(m => m.result.tools[0].name === 'echo'));
+    const statuses = await Promise.all(members.map(p => processStatus(p)));
+    assert.equal(new Set(statuses.map(s => s.owner_pid)).size, 1);
+    assert.ok(statuses.every(s => s.group_clients === 3));
+    for (const [i, p] of members.entries()) {
+      p.send({id: 'same-request', method: 'tools/call', params: {
+        name: 'echo', arguments: {tag: String(i), delay: 500}, _meta: {progressToken: 'same-progress'},
+      }});
+    }
+    await until(() => members.every(p => p.messages.some(m => m.method === 'notifications/progress')));
+    members[1].send({method: 'notifications/cancelled', params: {requestId: 'same-request'}});
+    const replies = members.map(p => () => p.messages.find(m => m.id === 'same-request'));
+    await until(() => replies[0]() && replies[2]());
+    assert.equal(replies[1](), undefined);
+    const data = [0, 2].map(i => JSON.parse(replies[i]().result.content[0].text));
+    assert.equal(data[0].pid, data[1].pid);
+    assert.deepEqual(data.map(x => x.args.tag), ['0', '2']);
+    for (const [i, p] of members.entries()) {
+      const progress = p.messages.filter(m => m.method === 'notifications/progress');
+      assert.deepEqual(progress.map(m => [m.params.progressToken, m.params.message]), [['same-progress', String(i)]]);
+    }
+    assert.equal((await records(dir)).filter(e => e.event === 'tools/call').length, 3);
+  } finally { await Promise.all(members.map(p => p.close())); }
+});
+
+test('live followers re-elect after a hard owner exit without replaying in-flight work', async () => {
+  const dir = await workspace();
+  const a = connect(dir, {extra: grouped});
+  const b = connect(dir, {extra: grouped});
+  const c = connect(dir, {extra: grouped});
+  const members = [a, b, c];
+  try {
+    await Promise.all(members.map(p => p.init()));
+    const {owner_pid: ownerPid} = await processStatus(a);
+    const owner = members.find(p => p.child.pid === ownerPid);
+    const survivors = members.filter(p => p !== owner);
+    const old = JSON.parse((await call(survivors[0], 'echo')).result.content[0].text).pid;
+    const running = survivors[0].request('tools/call', {name:'echo', arguments:{delay:4000}}, 'in-flight');
+    await until(async () => (await records(dir)).filter(e => e.event === 'tools/call' && e.pid === old).length === 2);
+    owner.child.kill();
+    assert.match((await running).error.message, /owner disconnected.*no automatic retry/);
+    const results = await Promise.all(survivors.map(p => call(p, 'echo')));
+    const pids = results.map(m => JSON.parse(m.result.content[0].text).pid);
+    assert.equal(pids[0], pids[1]);
+    assert.notEqual(pids[0], old);
+    await until(() => !alive(old), 'old backend exit');
+    const calls = (await records(dir)).filter(e => e.event === 'tools/call');
+    assert.equal(calls.length, 4);
+    assert.equal(calls.filter(e => e.pid === pids[0]).length, 2);
+  } finally {
+    await Promise.all(members.filter(p => p.child.exitCode === null && p.child.signalCode === null && !p.child.killed).map(p => p.close()));
+  }
+});
+
+test('named groups isolate configurations and private replicas keep private backends', async () => {
+  const dir = await workspace();
+  const a = connect(dir, {extra: grouped, env:{LAZY_TEST_CONFIG:'one'}});
+  const b = connect(dir, {extra: grouped, env:{LAZY_TEST_CONFIG:'two'}});
+  const privateArgs = ['--idle-ms', '0'];
+  const c = connect(dir, {extra: privateArgs});
+  const d = connect(dir, {extra: privateArgs});
+  const members = [a, b, c, d];
+  try {
+    await Promise.all(members.map(p => p.init()));
+    const replies = await Promise.all(members.map(p => call(p, 'echo')));
+    assert.equal(new Set(replies.map(m => JSON.parse(m.result.content[0].text).pid)).size, 4);
+  } finally { await Promise.all(members.map(p => p.close())); }
+});
+
+test('a changing Codex PATH shim does not split a named group', {skip: process.platform !== 'win32'}, async () => {
+  const dir = await workspace();
+  const codex = join(dir,'codex');
+  const pathKey = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH');
+  const members = ['shim-one','shim-two'].map(shim => connect(dir, {extra:grouped, env:{
+    CODEX_HOME:codex,
+    [pathKey]:join(codex,'tmp','arg0-windows',shim) + ';' + process.env[pathKey],
+  }}));
+  try {
+    await Promise.all(members.map(p => p.init()));
+    const replies = await Promise.all(members.map(p => call(p, 'echo')));
+    assert.equal(new Set(replies.map(m => JSON.parse(m.result.content[0].text).pid)).size, 1);
+  } finally { await Promise.all(members.map(p => p.close())); }
+});
+
+test('modern discovery is restored after the shared owner closes its stdio', async () => {
+  const dir = await workspace();
+  const members = Array.from({length: 2}, () => connect(dir, {extra:grouped, mode:'modern'}));
+  const params = {_meta:{'io.modelcontextprotocol/protocolVersion':'2026-07-28'}};
+  try {
+    const discovered = await Promise.all(members.map(p => p.request('server/discover', params)));
+    assert.ok(discovered.every(m => m.result.supportedVersions.includes('2026-07-28')));
+    const {owner_pid: ownerPid} = await processStatus(members[0]);
+    const owner = members.find(p => p.child.pid === ownerPid);
+    const follower = members.find(p => p !== owner);
+    await owner.close();
+    // Let the follower consume the owner EOF before submitting new work.
+    await until(async () => {
+      const reply = await follower.request('ping');
+      return !!reply.result;
+    });
+    const reply = await follower.request('tools/call', {...params, name:'echo'});
+    assert.ok(reply.result, JSON.stringify(reply));
+    assert.equal((await processStatus(follower)).owner_pid, follower.child.pid);
+  } finally {
+    await Promise.all(members.filter(p => p.child.exitCode === null && p.child.signalCode === null).map(p => p.close()));
+  }
+});
+
+test('a slow or disconnected follower does not block the shared backend', async () => {
+  const dir = await workspace();
+  const owner = connect(dir, {extra:grouped});
+  let follower;
+  try {
+    await owner.init();
+    follower = connect(dir, {extra:grouped});
+    await follower.init();
+    const first = JSON.parse((await call(owner, 'echo')).result.content[0].text);
+    follower.child.stdout.pause();
+    follower.send({id:'large', method:'tools/call', params:{name:'echo',arguments:{data:'x'.repeat(2*1024*1024)}}});
+    await until(async () => (await records(dir)).filter(e => e.event === 'tools/call').length === 2);
+    const reply = JSON.parse((await call(owner, 'echo')).result.content[0].text);
+    assert.equal(reply.pid, first.pid);
+    follower.child.stdout.resume();
+    await until(() => follower.messages.some(m => m.id === 'large'));
+    follower.send({id:'unfinished', method:'tools/call', params:{name:'echo',arguments:{delay:4000}}});
+    await until(async () => (await records(dir)).filter(e => e.event === 'tools/call').length === 4);
+    await follower.close();
+    await until(async () => (await records(dir)).some(e => e.event === 'notifications/cancelled'));
+    assert.equal((await processStatus(owner)).group_clients, 1);
+    assert.equal(JSON.parse((await call(owner, 'echo')).result.content[0].text).pid, first.pid);
+  } finally {
+    follower?.child.stdout.resume();
+    if (follower && follower.child.exitCode === null) await follower.close();
+    await owner.close();
+  }
+});
+
+test('unavailable cache storage still allows a private backend', async () => {
+  const dir = await workspace();
+  await writeFile(join(dir,'cache'),'not a directory');
+  const p = connect(dir);
+  try {
+    await p.init();
+    assert.ok((await call(p, 'echo')).result);
+  } finally { await p.close(); }
+});
+
+test('a private proxy rejects local IPC joins and still handles malformed stdio', {skip: process.platform !== 'win32'}, async () => {
+  const dir = await workspace();
+  const p = connect(dir, {env:{TEMP:dir,TMP:dir}});
+  try {
+    await p.init();
+    const [lease] = await readdir(join(dir,'mcp-lazy-proxy-groups-v1'));
+    const peer = createConnection('\\\\.\\pipe\\mcp-lazy-' + basename(lease,'.lock'));
+    try {
+      peer.setTimeout(3000, () => peer.destroy(new Error('IPC join timed out')));
+      peer.on('connect', () => peer.write('""\n'));
+      const answer = await createInterface({input:peer})[Symbol.asyncIterator]().next();
+      assert.equal(JSON.parse(answer.value), false);
+    } finally { peer.destroy(); }
+    p.child.stdin.write('{incomplete-json}\n');
+    const reply = await call(p, 'echo');
+    assert.ok(reply.result);
+    assert.ok(p.messages.some(m => m.id === null && m.error?.code === -32700));
+  } finally { await p.close(); }
+});
 
 test('process status is advertised on the first catalog page and local when asleep', async () => {
   const dir = await workspace(), keeper = connect(dir);

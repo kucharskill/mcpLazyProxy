@@ -1,4 +1,4 @@
-use crate::Proxy;
+use crate::{Proxy, group::ClientId};
 use serde_json::{Value, json};
 use std::{io, time::Duration};
 use tokio::time::Instant;
@@ -47,6 +47,15 @@ impl Proxy {
         {
             self.backend_has_tools = Some(capabilities.get("tools").is_some_and(Value::is_object));
             capabilities.entry("tools").or_insert_with(|| json!({}));
+            if self.config.group.is_some() {
+                capabilities.remove("logging");
+                if let Some(resources) = capabilities
+                    .get_mut("resources")
+                    .and_then(Value::as_object_mut)
+                {
+                    resources.remove("subscribe");
+                }
+            }
         }
         if method == "tools/list"
             && let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut)
@@ -58,9 +67,16 @@ impl Proxy {
         }
     }
 
-    pub async fn local_tools(&mut self, id: Value, params: &Value) -> io::Result<()> {
+    pub async fn local_tools(
+        &mut self,
+        client: ClientId,
+        id: Value,
+        params: &Value,
+    ) -> io::Result<()> {
         if !params["cursor"].is_null() {
-            return self.error(id, -32602, "Invalid tools/list cursor").await;
+            return self
+                .error(client, id, -32602, "Invalid tools/list cursor")
+                .await;
         }
         let mut result = json!({"tools":[self.process_tool()]});
         if modern(params) {
@@ -68,21 +84,29 @@ impl Proxy {
             result["ttlMs"] = json!(0);
             result["cacheScope"] = json!("private");
         }
-        self.out(&json!({"jsonrpc":"2.0","id":id,"result":result}))
+        self.out_to(client, &json!({"jsonrpc":"2.0","id":id,"result":result}))
             .await
     }
 
-    pub async fn process_status(&mut self, id: Value, params: &Value) -> io::Result<()> {
+    pub async fn process_status(
+        &mut self,
+        client: ClientId,
+        id: Value,
+        params: &Value,
+    ) -> io::Result<()> {
         let mut keep_alive = None;
         if let Some(args) = params.get("arguments") {
             let Some(args) = args.as_object() else {
-                return self.error(id, -32602, "Expected an arguments object").await;
+                return self
+                    .error(client, id, -32602, "Expected an arguments object")
+                    .await;
             };
             for (name, value) in args {
                 keep_alive = value.as_u64().filter(|sec| *sec <= MAX_KEEP_ALIVE_SEC);
                 if name != "keep_alive_sec" || keep_alive.is_none() {
                     return self
                         .error(
+                            client,
                             id,
                             -32602,
                             "Expected only keep_alive_sec, an integer from 0 to 86400",
@@ -138,6 +162,11 @@ impl Proxy {
             "state": state, "busy": busy, "sleep_in_sec": sleep_in,
             "idle_timeout_sec": self.config.idle.as_secs_f64(), "automatic_idle": !idle_disabled
         });
+        if let Some(group) = &self.config.group {
+            status["group"] = json!(group);
+            status["owner_pid"] = json!(std::process::id());
+            status["group_clients"] = json!(self.clients.len());
+        }
         if keep_alive.is_none()
             && let Some(log) = &self.log
         {
@@ -147,7 +176,7 @@ impl Proxy {
         if modern(params) {
             result["resultType"] = json!("complete");
         }
-        self.out(&json!({"jsonrpc":"2.0","id":id,"result":result}))
+        self.out_to(client, &json!({"jsonrpc":"2.0","id":id,"result":result}))
             .await
     }
 }

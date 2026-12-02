@@ -52,6 +52,9 @@ else if(mode==='child') {
       if(name==='background_roots')setTimeout(()=>out({id:'background-roots',method:'roots/list',params:{}}),400);
       if(name==='changed') out({method:'notifications/tools/list_changed'});
       if(name==='resources_changed') out({method:'notifications/resources/list_changed'});
+      if (m.params._meta?.progressToken !== undefined) {
+        out({method:'notifications/progress',params:{progressToken:m.params._meta.progressToken,progress:1,message:a.tag}});
+      }
       const timer=setTimeout(()=>{ calls.delete(m.id); out({id:m.id,result:{content:[{type:'text',text:JSON.stringify({name,pid:process.pid,args:a})}],_meta:{opaque:'keep'}}}); }, a.delay||0);
       calls.set(m.id,timer);
     } else if(m.id==='background-roots' && !m.method) {

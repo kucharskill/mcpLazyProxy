@@ -21,6 +21,10 @@ impl Log {
         let directory = std::env::temp_dir().join(stem);
         fs::create_dir_all(&directory)?;
         let path = directory.join(format!("{}_{}.jsonl", std::process::id(), stamp()));
+        Self::at(path)
+    }
+
+    pub fn at(path: PathBuf) -> io::Result<Self> {
         let file = OpenOptions::new().append(true).create(true).open(&path)?;
         Ok(Self {
             path,
@@ -28,7 +32,7 @@ impl Log {
             deferred: false,
         })
     }
-    fn record(&mut self, kind: &str, data: &Value) -> io::Result<()> {
+    pub fn record(&mut self, kind: &str, data: &Value) -> io::Result<()> {
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
@@ -42,9 +46,7 @@ impl Log {
         self.writer.write_all(b"}\n")?;
         self.writer.flush()
     }
-}
-impl crate::Proxy {
-    pub fn log_start(&mut self) {
+    pub fn start(&mut self, config: &crate::Config) -> io::Result<()> {
         let arguments: Vec<_> = std::env::args_os()
             .map(|v| v.to_string_lossy().into_owned())
             .collect();
@@ -56,9 +58,11 @@ impl crate::Proxy {
                 )
             })
             .collect();
-        self.log_event("proxy_started",json!({"version":crate::config::VERSION,"arguments":arguments,"environment":environment,
-            "cwd":std::env::current_dir().ok(),"idleMs":self.config.idle.as_millis(),"responseTimeoutMs":self.config.response_timeout.as_millis()}));
+        self.record("proxy_started", &json!({"version":crate::config::VERSION,"arguments":arguments,"environment":environment,
+            "cwd":std::env::current_dir().ok(),"idleMs":config.idle.as_millis(),"responseTimeoutMs":config.response_timeout.as_millis(),"group":config.group}))
     }
+}
+impl crate::Proxy {
     pub fn log_event(&mut self, kind: &str, data: Value) {
         if self
             .log

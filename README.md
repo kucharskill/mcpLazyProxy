@@ -107,6 +107,7 @@ Other requests have a separate **1-hour response timeout**. A timeout ends the b
 | `--idle-ms N` | `1800000` | Backend idle allowance after real operations; `0` retains it until the client exits or a failure occurs |
 | `--shutdown-ms N` | `2000` | Graceful shutdown allowance before forced tree cleanup |
 | `--response-timeout-ms N` | `3600000` | Independent deadline for each forwarded request |
+| `--group NAME` | Private to each process | Share one lazy backend between matching local proxy instances |
 
 Durations are in milliseconds, up to 86400000. Cache TTL and idle accept zero.
 
@@ -115,6 +116,20 @@ Durations are in milliseconds, up to 86400000. Cache TTL and idle accept zero.
 Application state held in backend RAM lasts for that process's lifetime. For an editor or another workflow that relies on an in-memory session, choose a retention period that fits the work and save persistent state before it expires. For example, `--idle-ms 10800000` keeps the backend for three hours after the last real response. Use `--idle-ms 0` when the session should last until the client disconnects. Discovery-only processes still close immediately.
 
 For process-bound identifiers inside a handshake or tool catalog, use `--cache-ttl-ms 0` to retrieve fresh metadata. Bridges to a separate desktop application should be checked for successful reconnection to that application's existing state.
+
+### Sharing a backend
+
+Put `--group NAME` before `--` in each proxy command that should share a backend:
+
+```text
+mcp-lazy-proxy --group ffmpeg -- npx.cmd -y mcp-ffmpeg-runtime@latest
+```
+
+The name, backend command, working directory, environment, and proxy settings determine which instances can share. A project with a different working directory gets its own backend. Set a common working directory only when the server's behavior and input paths allow it.
+
+Use a group for tools whose state can be shared across clients. Grouped clients share idle and sleep controls. Choose separate groups or omit the option for workflows that need separate process state or legacy client callbacks, resource subscriptions, or session logging controls.
+
+If the owner exits, the next request can elect a surviving proxy and reconnect. Calls interrupted by the exit return an error. Each MCP message is limited to 16 MiB.
 
 ## Diagnostics
 

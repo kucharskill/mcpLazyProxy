@@ -1,4 +1,7 @@
-use crate::config::Config;
+use crate::{
+    config::{Config, group_environment},
+    group::Lines,
+};
 use process_wrap::tokio::*;
 use std::{io, process::Stdio};
 use tokio::{
@@ -33,6 +36,9 @@ impl Backend {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            if config.group.is_some() {
+                command.env_clear().envs(group_environment());
+            }
         });
         command.wrap(KillOnDrop);
         #[cfg(windows)]
@@ -76,8 +82,8 @@ impl Backend {
         });
         eprintln!("mcp-lazy: backend started pid={:?}", child.id());
         let reader = tokio::spawn(async move {
-            let mut lines = BufReader::new(output).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut lines = Lines::new(BufReader::new(output));
+            while let Ok(Some(line)) = lines.next().await {
                 if events.send(Event::Line(generation, line)).await.is_err() {
                     return;
                 }
