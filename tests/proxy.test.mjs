@@ -263,6 +263,10 @@ test('process status is advertised on the first catalog page and local when asle
       const status = await processStatus(p);
       assert.equal(status.state, 'sleeping');
       assert.equal(status.scope, 'process');
+      assert.equal(status.owner_pid, p.child.pid);
+      assert.equal(status.worker_count, 1);
+      assert.equal(status.backend_pid, null);
+      assert.equal(status.last_use, null);
       assert.equal(status.sleep_in_sec, null);
       assert.equal(status.idle_timeout_sec, 0.5);
       assert.match(basename(status.logFilePath), new RegExp('^' + p.child.pid + '_'));
@@ -335,6 +339,13 @@ test('process status sets an exact sleep countdown that live calls do not renew'
     assert.equal(text(await call(p,'echo')).pid, backendPid);
     await until(async () => (await processStatus(p)).state === 'sleeping', 'short sleep deadline', 2200);
     assert.ok(!alive(backendPid));
+    const last = (await processStatus(p)).last_use;
+    assert.equal(last.method, 'tools/call');
+    assert.equal(last.tool, 'echo');
+    assert.ok(last.unix_ms <= Date.now() && last.seconds_ago >= 0);
+    await p.request('ping');
+    await p.request('tools/list');
+    assert.equal((await processStatus(p)).last_use.unix_ms, last.unix_ms);
   } finally { await p.close(); }
 });
 
@@ -350,12 +361,18 @@ test('shared sleep countdown waits for work from another client even without aut
     assert.equal(update.scope, 'group');
     assert.equal(update.group, 'shared-fixture');
     assert.equal(update.group_clients, 2);
+    assert.equal(update.worker_count, 2);
+    assert.equal(update.backend_pid, backendPid);
     assert.equal(update.automatic_idle, false);
     assert.equal(update.sleep_in_sec, 1);
     await until(async () => (await processStatus(a)).state === 'sleep_pending', 'group deadline reached');
     assert.ok(alive(backendPid));
     assert.equal(text(await slow).pid, backendPid);
     await until(async () => (await processStatus(b)).state === 'sleeping', 'group backend stops after reply');
+    const [aStatus,bStatus] = await Promise.all([processStatus(a),processStatus(b)]);
+    assert.equal(aStatus.owner_pid, bStatus.owner_pid);
+    assert.equal(aStatus.last_use.tool, 'echo');
+    assert.equal(aStatus.last_use.unix_ms, bStatus.last_use.unix_ms);
     assert.ok(!alive(backendPid));
   } finally { await Promise.all([a.close(),b.close()]); }
 });

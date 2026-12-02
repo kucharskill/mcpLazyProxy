@@ -74,10 +74,11 @@ once every ten minutes and skip freshly installed copies during that interval.
 
 Successful `initialize`, `server/discover`, `tools/list`, `resources/list`, and `resources/templates/list` results are cached for **10 minutes**. The first proxy instance for a cache identity discards metadata left by previous runs. Concurrent instances share fresh responses until the last instance exits; the next start refreshes metadata even within the TTL. The cache preserves their full results, including schemas, extension fields, numeric precision, and server metadata such as `ttlMs`. The local cache TTL is configured independently. Resource list-change and client root-change notifications invalidate both resource catalogs. The proxy adds its process control tool when serving the catalog, including from cache.
 
-`mcp_process_status` reports the backend state, the remaining seconds before
-sleep, and whether the action applies to this process or a shared group. Group
-status also includes the group name and connected client count. A status-only
-call returns `logFilePath` when available.
+`mcp_process_status` reports the backend state, remaining seconds before sleep,
+owner PID, and connected worker count, including the owner. It also names the
+group for a shared backend. The owner remembers the last real operation and
+its time while the backend sleeps. A status-only call returns `logFilePath`
+when available.
 
 - Omit arguments to check status.
 - Set `sleep_in_sec` to shorten or extend the running backend's deadline.

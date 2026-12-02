@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     io,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -37,11 +37,18 @@ struct Pending {
     client: ClientId,
     id: Value,
     method: String,
+    tool: Option<String>,
     cache_key: String,
     started: Instant,
     first_tools_page: bool,
     progress: Option<Value>,
 }
+struct LastUse {
+    at: SystemTime,
+    method: String,
+    tool: Option<String>,
+}
+
 struct Proxy {
     config: Config,
     cache: Cache,
@@ -64,6 +71,7 @@ struct Proxy {
     server_pending: HashMap<String, (ClientId, Instant)>,
     expires: Instant,
     sleep_override: Option<Instant>,
+    last_use: Option<LastUse>,
     backend_has_tools: Option<bool>,
     clients: HashMap<ClientId, mpsc::Sender<Value>>,
     ready_clients: HashSet<ClientId>,
@@ -95,8 +103,16 @@ impl Proxy {
     ) -> io::Result<()> {
         self.out_to(client, &rpc_error(id, code, text)).await
     }
-    fn touch(&mut self, method: &str) {
-        if self.sleep_override.is_none() && !discovery(method) {
+    fn record_backend_use(&mut self, method: &str, tool: Option<&str>) {
+        if discovery(method) {
+            return;
+        }
+        self.last_use = Some(LastUse {
+            at: SystemTime::now(),
+            method: method.chars().take(128).collect(),
+            tool: tool.map(str::to_owned),
+        });
+        if self.sleep_override.is_none() {
             self.expires = self.expires.max(Instant::now() + self.config.idle);
             self.log_deadline(method);
         }
@@ -141,12 +157,21 @@ impl Proxy {
             let progress = message
                 .pointer_mut("/params/_meta/progressToken")
                 .map(|token| std::mem::replace(token, json!(&wire)));
+            let tool = if method == "tools/call" {
+                message["params"]["name"]
+                    .as_str()
+                    .map(|name| name.chars().take(128).collect::<String>())
+            } else {
+                None
+            };
+            self.record_backend_use(&method, tool.as_deref());
             self.pending.insert(
                 wire.clone(),
                 Pending {
                     client,
                     id,
                     method: method.clone(),
+                    tool,
                     cache_key,
                     started: Instant::now(),
                     first_tools_page: method == "tools/list"
@@ -155,7 +180,6 @@ impl Proxy {
                 },
             );
             message["id"] = json!(wire);
-            self.touch(&method);
         }
         self.send(&message).await
     }
@@ -568,7 +592,7 @@ impl Proxy {
                     return Ok(());
                 }
                 if let Some(pending) = self.pending.remove(&wire) {
-                    self.touch(&pending.method);
+                    self.record_backend_use(&pending.method, pending.tool.as_deref());
                     if cacheable(&pending.method)
                         && let Some(result) = message.get("result")
                     {
@@ -738,6 +762,7 @@ impl Proxy {
             server_pending: HashMap::new(),
             expires: Instant::now(),
             sleep_override: None,
+            last_use: None,
             backend_has_tools: None,
             clients: HashMap::new(),
             ready_clients: HashSet::new(),

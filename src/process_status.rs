@@ -1,6 +1,9 @@
 use crate::{Proxy, group::ClientId};
 use serde_json::{Value, json};
-use std::{io, time::Duration};
+use std::{
+    io,
+    time::{Duration, UNIX_EPOCH},
+};
 use tokio::time::Instant;
 
 pub const NAME: &str = "mcp_process_status";
@@ -55,7 +58,7 @@ impl Proxy {
         json!({
             "name": NAME,
             "description": format!(
-                "Check whether the MCP backend is running, its remaining time before sleep, and whether it is shared. {scope} {idle} Omit arguments for status only. Set sleep_in_sec to shorten or extend the current backend's deadline. At the deadline the backend waits for outstanding requests to finish before stopping. Save work held in process memory before shortening the deadline. The next regular tool call can start the backend again. A status-only call includes the diagnostic log path when available."
+                "Check the MCP backend state, owner PID, connected worker count (including the owner), and time before sleep. The owner remembers the last real operation and when it used the backend, even while the backend sleeps. {scope} {idle} Omit arguments for status only. Set sleep_in_sec to shorten or extend the current backend's deadline. At the deadline the backend waits for outstanding requests to finish before stopping. Save work held in process memory before shortening the deadline. The next regular tool call can start the backend again. A status-only call includes the diagnostic log path when available."
             ),
             "annotations": {"title": "MCP process status", "destructiveHint": true, "openWorldHint": false},
             "inputSchema": {
@@ -182,11 +185,19 @@ impl Proxy {
         let mut status = json!({
             "state": state, "busy": busy, "sleep_in_sec": sleep_in,
             "idle_timeout_sec": self.config.idle.as_secs_f64(), "automatic_idle": !idle_disabled,
-            "scope": if self.config.group.is_some() { "group" } else { "process" }
+            "scope": if self.config.group.is_some() { "group" } else { "process" },
+            "owner_pid": std::process::id(),
+            "backend_pid": self.backend.as_ref().and_then(|backend| backend.child.id()),
+            "worker_count": self.clients.len(),
+            "last_use": self.last_use.as_ref().map(|used| json!({
+                "unix_ms": used.at.duration_since(UNIX_EPOCH).ok().map(|elapsed| elapsed.as_millis()),
+                "seconds_ago": used.at.elapsed().ok().map(|elapsed| elapsed.as_secs()),
+                "method": used.method,
+                "tool": used.tool,
+            }))
         });
         if let Some(group) = &self.config.group {
             status["group"] = json!(group);
-            status["owner_pid"] = json!(std::process::id());
             status["group_clients"] = json!(self.clients.len());
         }
         if status_only && let Some(log) = &self.log {
