@@ -279,22 +279,21 @@ impl Proxy {
                         )
                         .await;
                 }
-                if let Some(capabilities) = message["params"]["capabilities"].as_object_mut() {
-                    for name in ["roots", "sampling", "elicitation"] {
-                        capabilities.remove(name);
-                    }
-                }
+                let Some(params) = message["params"].as_object_mut() else {
+                    return self
+                        .error(client, id, -32602, "Expected initialize parameters")
+                        .await;
+                };
+                // A shared backend cannot use capabilities tied to one client's session.
+                params.insert("capabilities".into(), json!({}));
                 if waiting_since.is_none() && !self.initialize.is_null() {
-                    let params = &message["params"];
-                    if params["protocolVersion"] != self.initialize["protocolVersion"]
-                        || params["capabilities"] != self.initialize["capabilities"]
-                    {
+                    if message["params"]["protocolVersion"] != self.initialize["protocolVersion"] {
                         return self
                             .error(
                                 client,
                                 id,
                                 -32600,
-                                "MCP group has incompatible initialization parameters",
+                                "MCP group uses a different legacy protocol version",
                             )
                             .await;
                     }

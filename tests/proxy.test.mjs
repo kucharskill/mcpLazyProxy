@@ -122,6 +122,30 @@ test('named groups isolate configurations and private replicas keep private back
   } finally { await Promise.all(members.map(p => p.close())); }
 });
 
+test('named groups negotiate one legacy handshake for different client capabilities', async () => {
+  const dir = await workspace();
+  const options = {extra:grouped, mode:'slow-initialize'};
+  const owner = connect(dir, options);
+  const follower = connect(dir, options);
+  try {
+    const minimal = {...initParams, protocolVersion:'2025-06-18', capabilities:{elicitation:{}}};
+    const extended = {...minimal, capabilities:{
+      elicitation:{}, experimental:{'openai/form':{}},
+      extensions:{'codex/connection-lease':{}, 'io.modelcontextprotocol/ui':{}},
+    }};
+    const first = owner.request('initialize', extended);
+    await until(async () => (await records(dir)).some(e => e.event === 'initialize'));
+    const second = follower.request('initialize', minimal);
+    const [a,b] = await Promise.all([first,second]);
+    assert.ok(a.result, JSON.stringify(a));
+    assert.ok(b.result, JSON.stringify(b));
+    assert.deepEqual(a.result,b.result);
+    const incompatible = await follower.request('initialize', {...minimal, protocolVersion:'2025-11-25'});
+    assert.equal(incompatible.error?.code,-32600);
+    assert.deepEqual((await records(dir)).filter(e => e.event==='initialize').map(e => e.capabilities),[{}]);
+  } finally { await Promise.all([owner.close(),follower.close()]); }
+});
+
 test('a changing Codex PATH shim does not split a named group', {skip: process.platform !== 'win32'}, async () => {
   const dir = await workspace();
   const codex = join(dir,'codex');

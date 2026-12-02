@@ -13,7 +13,10 @@ else if(mode==='child') {
   let initialized=false, modernSelected=false, calls=new Map(), rootsCall;
   const rl=createInterface({input:process.stdin});
   rl.on('line',line=>{
-    const m=JSON.parse(line); record(m.method||'response', {id:m.id});
+    const m=JSON.parse(line);
+    record(m.method||'response', m.method==='initialize'
+      ? {id:m.id, capabilities:m.params.capabilities}
+      : {id:m.id});
     if(mode==='logging'&&m.method==='initialize')process.stderr.write(Buffer.from([255,10]));
     if(mode==='logging')process.stderr.write('fixture diagnostic '+(m.method||'response')+'\n');
     if(m.method==='initialize') {
