@@ -74,16 +74,16 @@ once every ten minutes and skip freshly installed copies during that interval.
 
 Successful `initialize`, `server/discover`, `tools/list`, `resources/list`, and `resources/templates/list` results are cached for **10 minutes**. The first proxy instance for a cache identity discards metadata left by previous runs. Concurrent instances share fresh responses until the last instance exits; the next start refreshes metadata even within the TTL. The cache preserves their full results, including schemas, extension fields, numeric precision, and server metadata such as `ttlMs`. The local cache TTL is configured independently. Resource list-change and client root-change notifications invalidate both resource catalogs. The proxy adds its process control tool when serving the catalog, including from cache.
 
-`mcp_process_status` reports the local backend state, its configured idle limit,
-and the seconds before it is eligible to stop. Outstanding requests can delay
-shutdown. A status-only call also returns `logFilePath` when the instance has a
-log. The path points to the local file and the response contains no log entries.
+`mcp_process_status` reports the backend state, the remaining seconds before
+sleep, and whether the action applies to this process or a shared group. Group
+status also includes the group name and connected client count. A status-only
+call returns `logFilePath` when available.
 
-- Omit `keep_alive_sec` to check status without changing the deadline.
-- Set it to a positive integer up to 86400 to keep a running backend alive at
-  least that long from now. A later existing deadline stays in effect.
-- Set it to `0` to stop the backend once current requests finish, even when
-  automatic idle shutdown is disabled. Save work kept in process memory first.
+- Omit arguments to check status.
+- Set `sleep_in_sec` to shorten or extend the running backend's deadline.
+  For example, `5` sets it to five seconds from now, and `0` requests sleep as
+  soon as work finishes. Outstanding requests can delay shutdown. Save work
+  kept in process memory before shortening the deadline.
 
 This tool leaves stopped backends asleep. The next regular tool call starts the
 backend again. `mcp_process_status` is reserved for the proxy.

@@ -81,16 +81,13 @@ impl crate::Proxy {
     }
     pub fn log_idle_deferred(&mut self) {
         if self.backend.is_none()
-            || self.config.idle.is_zero()
-            || tokio::time::Instant::now() < self.expires
+            || self
+                .sleep_deadline()
+                .is_none_or(|deadline| tokio::time::Instant::now() < deadline)
         {
             return;
         }
-        let busy = !self.pending.is_empty()
-            || !self.queue.is_empty()
-            || !self.server_pending.is_empty()
-            || self.handshake.is_some();
-        if !busy || !self.log.as_ref().is_some_and(|log| !log.deferred) {
+        if !self.has_work() || !self.log.as_ref().is_some_and(|log| !log.deferred) {
             return;
         }
         if let Some(log) = self.log.as_mut() {
@@ -102,7 +99,7 @@ impl crate::Proxy {
         if let Some(log) = self.log.as_mut() {
             log.deferred = false;
         }
-        self.log_event("idle_deadline_changed",json!({"method":method,"idleMs":self.config.idle.as_millis(),"expiresInMs":self.expires.saturating_duration_since(tokio::time::Instant::now()).as_millis()}));
+        self.log_event("idle_deadline_changed",json!({"method":method,"idleMs":self.config.idle.as_millis(),"expiresInMs":self.sleep_deadline().unwrap_or(self.expires).saturating_duration_since(tokio::time::Instant::now()).as_millis()}));
     }
 }
 

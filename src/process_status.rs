@@ -4,7 +4,35 @@ use std::{io, time::Duration};
 use tokio::time::Instant;
 
 pub const NAME: &str = "mcp_process_status";
-const MAX_KEEP_ALIVE_SEC: u64 = 86_400;
+const MAX_SLEEP_SEC: u64 = 86_400;
+
+enum SleepSetting {
+    Set(u64),
+    Extend(u64),
+}
+
+fn sleep_setting(params: &Value) -> Result<Option<SleepSetting>, &'static str> {
+    let Some(args) = params.get("arguments") else {
+        return Ok(None);
+    };
+    let args = args.as_object().ok_or("Expected an arguments object")?;
+    let Some((name, value)) = args.iter().next() else {
+        return Ok(None);
+    };
+    let invalid = "Expected only sleep_in_sec or keep_alive_sec, an integer from 0 to 86400";
+    let seconds = value
+        .as_u64()
+        .filter(|sec| *sec <= MAX_SLEEP_SEC)
+        .ok_or(invalid)?;
+    if args.len() != 1 {
+        return Err(invalid);
+    }
+    match (name.as_str(), seconds) {
+        ("sleep_in_sec", _) | ("keep_alive_sec", 0) => Ok(Some(SleepSetting::Set(seconds))),
+        ("keep_alive_sec", _) => Ok(Some(SleepSetting::Extend(seconds))),
+        _ => Err(invalid),
+    }
+}
 
 fn modern(params: &Value) -> bool {
     params["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
@@ -12,6 +40,10 @@ fn modern(params: &Value) -> bool {
 
 impl Proxy {
     fn process_tool(&self) -> Value {
+        let scope = match &self.config.group {
+            Some(name) => format!("This controls the backend shared by clients in group '{name}'."),
+            None => "This controls the backend process for this MCP instance.".to_owned(),
+        };
         let idle = if self.config.idle.is_zero() {
             "Automatic idle shutdown is disabled for this server.".to_owned()
         } else {
@@ -23,15 +55,19 @@ impl Proxy {
         json!({
             "name": NAME,
             "description": format!(
-                "Check whether the local server process for this MCP is running and when it can stop for inactivity. {idle} Its tools remain available and the next regular tool call starts the process again. State kept only in process memory may be lost. Use keep_alive_sec before a long gap between calls if you need to preserve that state. A status-only call also reports the local diagnostic log path when available."
+                "Check whether the MCP backend is running, its remaining time before sleep, and whether it is shared. {scope} {idle} Omit arguments for status only. Set sleep_in_sec to shorten or extend the current backend's deadline. At the deadline the backend waits for outstanding requests to finish before stopping. Save work held in process memory before shortening the deadline. The next regular tool call can start the backend again. A status-only call includes the diagnostic log path when available."
             ),
             "annotations": {"title": "MCP process status", "destructiveHint": true, "openWorldHint": false},
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "sleep_in_sec": {
+                        "type": "integer", "minimum": 0, "maximum": MAX_SLEEP_SEC,
+                        "description": "Set the number of seconds from now before the current backend may stop. Zero requests sleep as soon as outstanding requests finish. A sleeping backend stays asleep."
+                    },
                     "keep_alive_sec": {
-                        "type": "integer", "minimum": 0, "maximum": MAX_KEEP_ALIVE_SEC,
-                        "description": "Omit to check status. A positive value keeps a running process alive for at least this many seconds from now. Zero stops the process as soon as outstanding requests finish. Save work first: state kept only in process memory may be lost. This option does not start a stopped process."
+                        "type": "integer", "minimum": 0, "maximum": MAX_SLEEP_SEC,
+                        "description": "Legacy option. A positive value keeps the backend alive for at least this many seconds. Zero requests sleep when work finishes. Use sleep_in_sec to set an exact deadline. Supply only one option."
                     }
                 },
                 "additionalProperties": false
@@ -94,39 +130,25 @@ impl Proxy {
         id: Value,
         params: &Value,
     ) -> io::Result<()> {
-        let mut keep_alive = None;
-        if let Some(args) = params.get("arguments") {
-            let Some(args) = args.as_object() else {
-                return self
-                    .error(client, id, -32602, "Expected an arguments object")
-                    .await;
-            };
-            for (name, value) in args {
-                keep_alive = value.as_u64().filter(|sec| *sec <= MAX_KEEP_ALIVE_SEC);
-                if name != "keep_alive_sec" || keep_alive.is_none() {
-                    return self
-                        .error(
-                            client,
-                            id,
-                            -32602,
-                            "Expected only keep_alive_sec, an integer from 0 to 86400",
-                        )
-                        .await;
-                }
-            }
-        }
+        let setting = match sleep_setting(params) {
+            Ok(setting) => setting,
+            Err(error) => return self.error(client, id, -32602, error).await,
+        };
+        let status_only = setting.is_none();
 
         if self.backend.is_some() {
-            match keep_alive {
-                Some(0) => {
-                    self.sleep_requested = true;
+            match setting {
+                Some(SleepSetting::Set(seconds)) => {
+                    self.sleep_override = Some(Instant::now() + Duration::from_secs(seconds));
+                    self.log_deadline(NAME);
                     self.stop_if_idle().await;
                 }
-                Some(seconds) => {
-                    self.sleep_requested = false;
+                Some(SleepSetting::Extend(seconds)) => {
                     self.operational = true;
+                    let previous = self.sleep_override.take().unwrap_or(self.expires);
                     self.expires = self
                         .expires
+                        .max(previous)
                         .max(Instant::now() + Duration::from_secs(seconds));
                     self.log_deadline(NAME);
                 }
@@ -137,21 +159,20 @@ impl Proxy {
         let running = self.backend.is_some();
         let busy = self.has_work();
         let idle_disabled = self.config.idle.is_zero();
+        let now = Instant::now();
         let sleep_in = if !running {
             None
-        } else if self.sleep_requested || !self.operational {
+        } else if self.sleep_override.is_none() && !self.operational {
             Some(0)
-        } else if idle_disabled {
-            None
         } else {
-            Some(
-                self.expires
-                    .saturating_duration_since(Instant::now())
+            self.sleep_deadline().map(|deadline| {
+                deadline
+                    .saturating_duration_since(now)
                     .as_nanos()
-                    .div_ceil(1_000_000_000) as u64,
-            )
+                    .div_ceil(1_000_000_000) as u64
+            })
         };
-        let state = if self.sleep_requested {
+        let state = if self.sleep_override.is_some_and(|deadline| now >= deadline) {
             "sleep_pending"
         } else if running {
             "running"
@@ -160,16 +181,15 @@ impl Proxy {
         };
         let mut status = json!({
             "state": state, "busy": busy, "sleep_in_sec": sleep_in,
-            "idle_timeout_sec": self.config.idle.as_secs_f64(), "automatic_idle": !idle_disabled
+            "idle_timeout_sec": self.config.idle.as_secs_f64(), "automatic_idle": !idle_disabled,
+            "scope": if self.config.group.is_some() { "group" } else { "process" }
         });
         if let Some(group) = &self.config.group {
             status["group"] = json!(group);
             status["owner_pid"] = json!(std::process::id());
             status["group_clients"] = json!(self.clients.len());
         }
-        if keep_alive.is_none()
-            && let Some(log) = &self.log
-        {
+        if status_only && let Some(log) = &self.log {
             status["logFilePath"] = json!(log.path.to_string_lossy());
         }
         let mut result = json!({"content":[{"type":"text","text":status.to_string()}],"structuredContent":status});

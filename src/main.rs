@@ -63,7 +63,7 @@ struct Proxy {
     pending: HashMap<String, Pending>,
     server_pending: HashMap<String, (ClientId, Instant)>,
     expires: Instant,
-    sleep_requested: bool,
+    sleep_override: Option<Instant>,
     backend_has_tools: Option<bool>,
     clients: HashMap<ClientId, mpsc::Sender<Value>>,
     ready_clients: HashSet<ClientId>,
@@ -96,7 +96,7 @@ impl Proxy {
         self.out_to(client, &rpc_error(id, code, text)).await
     }
     fn touch(&mut self, method: &str) {
-        if !discovery(method) {
+        if self.sleep_override.is_none() && !discovery(method) {
             self.expires = self.expires.max(Instant::now() + self.config.idle);
             self.log_deadline(method);
         }
@@ -640,7 +640,7 @@ impl Proxy {
     }
     async fn stop(&mut self, reason: &str) {
         self.cache_fills.clear();
-        self.sleep_requested = false;
+        self.sleep_override = None;
         self.handshake = None;
         self.server_pending.clear();
         if let Some(mut backend) = self.backend.take() {
@@ -658,12 +658,19 @@ impl Proxy {
             && self.server_pending.is_empty()
             && self.handshake.is_none())
     }
+    fn sleep_deadline(&self) -> Option<Instant> {
+        self.sleep_override
+            .or_else(|| (!self.config.idle.is_zero()).then_some(self.expires))
+    }
+
     async fn stop_if_idle(&mut self) {
         if self.backend.is_none() || self.has_work() {
             return;
         }
-        if self.sleep_requested {
-            self.stop("sleep_requested").await;
+        if let Some(deadline) = self.sleep_override {
+            if Instant::now() >= deadline {
+                self.stop("sleep_requested").await;
+            }
         } else if !self.operational {
             self.stop("discovery_complete").await;
         } else if !self.config.idle.is_zero() && Instant::now() >= self.expires {
@@ -730,7 +737,7 @@ impl Proxy {
             pending: HashMap::new(),
             server_pending: HashMap::new(),
             expires: Instant::now(),
-            sleep_requested: false,
+            sleep_override: None,
             backend_has_tools: None,
             clients: HashMap::new(),
             ready_clients: HashSet::new(),

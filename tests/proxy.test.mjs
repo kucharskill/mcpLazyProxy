@@ -256,19 +256,22 @@ test('process status is advertised on the first catalog page and local when asle
       assert.equal(first.extra, 'original');
       assert.equal(first.nextCursor, 'next');
       assert.equal(first.tools[1].inputSchema.properties.keep_alive_sec.minimum, 0);
+      assert.equal(first.tools[1].inputSchema.properties.sleep_in_sec.minimum, 0);
       const next = (await p.request('tools/list', {cursor: first.nextCursor})).result;
       assert.deepEqual(next.tools.map(t => t.name), ['echo']);
       const before = await records(dir);
       const status = await processStatus(p);
       assert.equal(status.state, 'sleeping');
+      assert.equal(status.scope, 'process');
       assert.equal(status.sleep_in_sec, null);
       assert.equal(status.idle_timeout_sec, 0.5);
       assert.match(basename(status.logFilePath), new RegExp('^' + p.child.pid + '_'));
       await access(status.logFilePath);
-      const extension = await processStatus(p, {keep_alive_sec: 10});
+      const extension = await processStatus(p, {sleep_in_sec: 10});
       assert.equal(extension.state, 'sleeping');
       assert.equal(extension.logFilePath, undefined);
       assert.equal((await call(p, 'mcp_process_status', {keep_alive_sec: -1})).error.code, -32602);
+      assert.equal((await call(p, 'mcp_process_status', {sleep_in_sec: 5, keep_alive_sec: 10})).error.code, -32602);
       assert.deepEqual(await records(dir), before);
       if (warm) assert.match(p.stderr, /cache hit tools\/list/);
     } finally { await p.close(); }
@@ -318,6 +321,43 @@ test('explicit sleep preserves outstanding requests and allows the next tool cal
     assert.equal((await processStatus(p, {keep_alive_sec: 0})).state, 'sleeping');
     assert.ok(!alive(next.pid));
   } finally { await p.close(); }
+});
+
+test('process status sets an exact sleep countdown that live calls do not renew', async () => {
+  const dir = await workspace();
+  const p = connect(dir, {extra:['--idle-ms', '10800000']});
+  try {
+    await p.init();
+    const backendPid = text(await call(p,'echo')).pid;
+    assert.ok((await processStatus(p)).sleep_in_sec > 10000);
+    assert.equal((await processStatus(p,{sleep_in_sec: 5})).sleep_in_sec, 5);
+    assert.equal((await processStatus(p,{sleep_in_sec: 1})).sleep_in_sec, 1);
+    assert.equal(text(await call(p,'echo')).pid, backendPid);
+    await until(async () => (await processStatus(p)).state === 'sleeping', 'short sleep deadline', 2200);
+    assert.ok(!alive(backendPid));
+  } finally { await p.close(); }
+});
+
+test('shared sleep countdown waits for work from another client even without automatic idle', async () => {
+  const dir = await workspace();
+  const a = connect(dir, {extra:grouped}), b = connect(dir, {extra:grouped});
+  try {
+    await Promise.all([a.init(),b.init()]);
+    const backendPid = text(await call(a,'echo')).pid;
+    const slow = call(a,'echo',{delay:1800});
+    await until(async () => (await records(dir)).filter(e => e.event === 'tools/call').length === 2);
+    const update = await processStatus(b,{sleep_in_sec:1});
+    assert.equal(update.scope, 'group');
+    assert.equal(update.group, 'shared-fixture');
+    assert.equal(update.group_clients, 2);
+    assert.equal(update.automatic_idle, false);
+    assert.equal(update.sleep_in_sec, 1);
+    await until(async () => (await processStatus(a)).state === 'sleep_pending', 'group deadline reached');
+    assert.ok(alive(backendPid));
+    assert.equal(text(await slow).pid, backendPid);
+    await until(async () => (await processStatus(b)).state === 'sleeping', 'group backend stops after reply');
+    assert.ok(!alive(backendPid));
+  } finally { await Promise.all([a.close(),b.close()]); }
 });
 
 test('version is readable through a captured native process',()=>{
