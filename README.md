@@ -30,7 +30,7 @@ The reports describe particular versions and environments. They provide concrete
 | Client exits or the proxy is killed | Clean up the owned backend tree using Windows Job Objects |
 | A request stops responding | Apply an independent response deadline, return an error, and clean up the backend |
 
-The client keeps its connection to the lightweight proxy while the heavier backend comes and goes. Each proxy instance owns its backend processes; discovery responses are shared through the disk cache. Concurrent cold misses may briefly start separate backends.
+The client keeps its connection to the lightweight proxy while the heavier backend comes and goes. With [`--group`](#sharing-a-backend), matching proxy instances in different chats share one backend. Discovery responses are cached on disk across instances.
 
 ## Install and run
 
