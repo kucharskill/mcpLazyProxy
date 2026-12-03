@@ -185,6 +185,34 @@ test('modern discovery is restored after the shared owner closes its stdio', asy
   }
 });
 
+test('closing the shared owner delivers in-flight follower replies before exit', async () => {
+  const dir = await workspace();
+  const options = {extra: grouped};
+  const owner = connect(dir, options);
+  let follower;
+  try {
+    await owner.init();
+    follower = connect(dir, options);
+    await follower.init();
+    const data = 'x'.repeat(256 * 1024);
+    const running = call(follower, 'echo', {delay: 1000, data});
+    await until(async () => (await records(dir)).some(e => e.event === 'tools/call'));
+    const closed = owner.close();
+    await until(async () => (await follower.request('ping')).error?.message
+      === 'MCP group owner is shutting down', 'owner stops accepting new requests');
+    const reply = await running;
+    assert.ok(reply.result, JSON.stringify(reply.error));
+    assert.equal(JSON.parse(reply.result.content[0].text).args.data, data);
+    await closed;
+    assert.equal((await records(dir)).filter(e => e.event === 'tools/call').length, 1);
+    await until(async () => !!(await follower.request('ping')).result, 'follower sees owner exit');
+    assert.equal((await processStatus(follower)).owner_pid, follower.child.pid);
+  } finally {
+    if (owner.child.exitCode === null) await owner.close();
+    if (follower && follower.child.exitCode === null) await follower.close();
+  }
+});
+
 test('a slow or disconnected follower does not block the shared backend', async () => {
   const dir = await workspace();
   const owner = connect(dir, {extra:grouped});

@@ -27,6 +27,7 @@ use tokio::{
 };
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(120);
+const GROUP_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct CacheWait {
     client: ClientId,
@@ -79,6 +80,22 @@ struct Proxy {
     log: Option<logging::Log>,
 }
 impl Proxy {
+    fn has_group_requests(&self) -> bool {
+        self.pending.values().any(|request| request.client != LOCAL)
+            || self
+                .queue
+                .iter()
+                .any(|(client, message)| *client != LOCAL && message.get("id").is_some())
+            || self
+                .cache_waiters
+                .iter()
+                .any(|request| request.client != LOCAL)
+            || self
+                .init_followers
+                .iter()
+                .any(|(client, _)| *client != LOCAL)
+    }
+
     async fn out(&mut self, message: &Value) -> io::Result<()> {
         self.out_to(LOCAL, message).await
     }
@@ -736,9 +753,9 @@ impl Proxy {
         tx: mpsc::Sender<Event>,
         mut rx: mpsc::Receiver<Event>,
         mut clients: mpsc::Receiver<group::Event>,
-        mut shutdown: oneshot::Receiver<()>,
+        mut shutdown: oneshot::Receiver<group::Shutdown>,
         log: Option<logging::Log>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Instant>> {
         let diagnostics = diagnostics::Control::open(&config.cache_dir.join("diagnostics")).ok();
         let mut proxy = Proxy {
             cache: Cache::new(&config),
@@ -773,16 +790,31 @@ impl Proxy {
             proxy.log_event("group_owner", json!({"group":proxy.config.group}));
         }
         let mut tick = interval(Duration::from_millis(50));
+        let mut drain_deadline = None;
         let result = loop {
             let action: io::Result<bool> = tokio::select! {
-                _ = &mut shutdown => Ok(false),
+                mode = &mut shutdown, if drain_deadline.is_none() => {
+                    if matches!(mode, Ok(group::Shutdown::OwnerEof))
+                        && proxy.config.group.is_some() && proxy.has_group_requests() {
+                        // Keep any shared handshake requested by the local client in flight.
+                        proxy.clients.remove(&LOCAL);
+                        drain_deadline = Some(Instant::now() + GROUP_DRAIN_TIMEOUT);
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                },
                 event = clients.recv() => match event {
                     Some(group::Event::Open(id, out)) => {
                         proxy.clients.insert(id, out);
                         Ok(true)
                     }
                     Some(group::Event::Message(id, message)) if proxy.clients.contains_key(&id) => {
-                        if message.is_object() && message["jsonrpc"] == "2.0" {
+                        if drain_deadline.is_some() && message["method"].is_string()
+                            && let Some(request_id) = message.get("id")
+                        {
+                            proxy.error(id, request_id.clone(), -32000, "MCP group owner is shutting down").await.map(|_| true)
+                        } else if message.is_object() && message["jsonrpc"] == "2.0" {
                             proxy.client_request(id, message, None).await.map(|_| true)
                         } else {
                             proxy.error(id, Value::Null, -32700, "Expected a JSON-RPC 2.0 object").await.map(|_| true)
@@ -847,9 +879,14 @@ impl Proxy {
                 }
                 }
             }
+            if drain_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline || !proxy.has_group_requests())
+            {
+                break Ok(());
+            }
         };
         proxy.stop("proxy_exit").await;
-        result
+        result.map(|_| drain_deadline)
     }
 }
 

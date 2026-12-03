@@ -13,7 +13,7 @@ use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{mpsc, oneshot},
     task::{JoinHandle, JoinSet},
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 
 pub type ClientId = u64;
@@ -29,6 +29,11 @@ pub enum Event {
     Message(ClientId, Value),
     Close(ClientId),
     ListenerFailed(io::Error),
+}
+
+pub enum Shutdown {
+    Immediate,
+    OwnerEof,
 }
 
 // Keeping the partial line in this struct makes reads safe to cancel in select!.
@@ -188,10 +193,10 @@ impl Group {
                 let task = tokio::spawn(async move {
                     let result =
                         Proxy::run(config, events_tx, events_rx, client_rx, shutdown, log).await;
-                    let _ = stop_listener.send(());
+                    let _ = stop_listener.send(result.as_ref().ok().copied().flatten());
                     let _ = listener_task.await;
                     drop(lock);
-                    result
+                    result.map(|_| ())
                 });
                 return Ok(Link {
                     responses,
@@ -253,13 +258,13 @@ async fn accept(
     mut listener: endpoint::Listener,
     events: mpsc::Sender<Event>,
     profile: Option<String>,
-    mut shutdown: oneshot::Receiver<()>,
+    mut shutdown: oneshot::Receiver<Option<Instant>>,
 ) {
     let mut tasks = JoinSet::new();
     let mut id = LOCAL;
-    loop {
+    let flush_deadline = loop {
         tokio::select! {
-            _ = &mut shutdown => break,
+            deadline = &mut shutdown => break deadline.ok().flatten(),
             result = listener.accept(), if tasks.len() < MAX_CLIENTS - 1 => {
                 match result {
                     Ok(stream) => {
@@ -268,12 +273,20 @@ async fn accept(
                     }
                     Err(error) => {
                         let _ = events.send(Event::ListenerFailed(error)).await;
-                        break;
+                        break None;
                     }
                 }
             }
             _ = tasks.join_next(), if !tasks.is_empty() => (),
         }
+    };
+    drop(listener);
+    if let Some(deadline) = flush_deadline {
+        // The proxy has dropped its senders. Let peers flush already queued replies.
+        let _ = timeout_at(deadline.min(Instant::now() + IO_TIMEOUT), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
     }
     tasks.shutdown().await;
 }
@@ -300,7 +313,10 @@ async fn peer(
     if write(&mut writer, &Value::Bool(true)).await.is_ok() {
         tokio::select! {
             _ = async { while let Ok(Some(message)) = reader.json().await {
-                if events.send(Event::Message(id, message)).await.is_err() { break; }
+                if events.send(Event::Message(id, message)).await.is_err() {
+                    // Finish any queued writes before closing the peer.
+                    std::future::pending::<()>().await;
+                }
             } } => (),
             _ = async { while let Some(message) = replies.recv().await {
                 if write(&mut writer, &message).await.is_err() { break; }
@@ -313,7 +329,7 @@ async fn peer(
 enum Channel {
     Local {
         client_tx: mpsc::Sender<Event>,
-        stop: oneshot::Sender<()>,
+        stop: oneshot::Sender<Shutdown>,
         task: JoinHandle<io::Result<()>>,
     },
     Remote {
@@ -377,10 +393,10 @@ impl Link {
         }
     }
 
-    async fn close(self) -> io::Result<()> {
+    async fn close(self, shutdown: Shutdown) -> io::Result<()> {
         match self.channel {
             Channel::Local { stop, task, .. } => {
-                let _ = stop.send(());
+                let _ = stop.send(shutdown);
                 task.await?
             }
             Channel::Remote { task, .. } => {
@@ -578,6 +594,7 @@ pub async fn run(config: Config) -> io::Result<()> {
         let _ = log.start(&config);
     }
     let mut link = None;
+    let mut shutdown = Shutdown::Immediate;
     let result = async {
         link = Some(tokio::select! {
             _ = &mut interrupt => return Ok(()),
@@ -593,7 +610,10 @@ pub async fn run(config: Config) -> io::Result<()> {
                         match incoming? {
                             Some(Input::Message(message)) => if frontend.forward(active, message).await.is_ok() { continue; },
                             Some(Input::Invalid) => { frontend.invalid_input().await?; continue; }
-                            None => break,
+                            None => {
+                                shutdown = Shutdown::OwnerEof;
+                                break;
+                            }
                         }
                     }
                     response = active.responses.recv() => {
@@ -605,7 +625,7 @@ pub async fn run(config: Config) -> io::Result<()> {
                 }
                 let closed = link.take().unwrap();
                 let local = matches!(closed.channel, Channel::Local { .. });
-                closed.close().await?;
+                closed.close(Shutdown::Immediate).await?;
                 if local { break; }
                 frontend.lost().await?;
             } else {
@@ -634,8 +654,8 @@ pub async fn run(config: Config) -> io::Result<()> {
                             Ok(())
                         } else {
                             tokio::select! {
-                                _ = &mut interrupt => { next.close().await?; break; }
-                                _ = parent_events.recv() => { next.close().await?; break; }
+                                _ = &mut interrupt => { next.close(Shutdown::Immediate).await?; break; }
+                                _ = parent_events.recv() => { next.close(Shutdown::Immediate).await?; break; }
                                 result = timeout(Duration::from_secs(125), frontend.resume(&mut next)) => match result {
                                     Ok(result) => result,
                                     Err(e) => Err(e.into()),
@@ -643,7 +663,7 @@ pub async fn run(config: Config) -> io::Result<()> {
                             }
                         };
                         if let Err(e) = resumed {
-                            next.close().await?;
+                            next.close(Shutdown::Immediate).await?;
                             if let Some(id) = message.get("id") {
                                 frontend.write(&rpc_error(id.clone(), -32000, &e.to_string())).await?;
                             }
@@ -652,7 +672,7 @@ pub async fn run(config: Config) -> io::Result<()> {
                         link = Some(next);
                         let next = link.as_ref().unwrap();
                         if frontend.forward(next, message).await.is_err() {
-                            link.take().unwrap().close().await?;
+                            link.take().unwrap().close(Shutdown::Immediate).await?;
                             frontend.lost().await?;
                         }
                     }
@@ -665,7 +685,12 @@ pub async fn run(config: Config) -> io::Result<()> {
         Ok(())
     }.await;
     let result = if let Some(link) = link {
-        let closed = link.close().await;
+        let owner_eof = matches!(shutdown, Shutdown::OwnerEof);
+        let closed = tokio::select! {
+            result = link.close(shutdown) => result,
+            _ = &mut interrupt, if owner_eof => Ok(()),
+            _ = parent_events.recv(), if owner_eof => Ok(()),
+        };
         result.and(closed)
     } else {
         result
